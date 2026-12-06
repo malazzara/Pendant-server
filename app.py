@@ -1,0 +1,227 @@
+"""Pendant server: voice in -> Claude (on your Claude plan) -> voice out.
+
+Endpoints (all but /health need header  Authorization: Bearer <PENDANT_TOKEN>):
+  GET  /health                 -> {"ok": true}
+  POST /v1/voice               body = WAV audio (16 kHz mono 16-bit recommended)
+                               -> {"transcript", "reply", "audio_url"}
+  POST /v1/ask                 JSON {"text": "...", "speak": true|false}
+                               -> {"reply", "audio_url"?}
+  GET  /v1/audio/<id>.wav      -> spoken reply (WAV)
+  POST /v1/reset               -> start a fresh conversation
+"""
+
+import json
+import os
+import pathlib
+import secrets
+import subprocess
+import sys
+import threading
+import time
+import uuid
+
+from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import FileResponse
+
+TOKEN = os.environ.get("PENDANT_TOKEN", "")
+DATA = pathlib.Path(os.environ.get("PENDANT_DATA", "/var/lib/pendant"))
+AUDIO_DIR = DATA / "audio"
+WORKSPACE = DATA / "workspace"
+STATE_FILE = DATA / "session.json"
+
+WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "base.en")
+PIPER_VOICE = os.environ.get("PIPER_VOICE", str(DATA / "voices" / "en_US-ryan-medium.onnx"))
+TTS_SAMPLE_RATE = int(os.environ.get("TTS_SAMPLE_RATE", "16000"))
+SESSION_IDLE_SEC = int(os.environ.get("SESSION_IDLE_MIN", "30")) * 60
+CLAUDE_TIMEOUT = int(os.environ.get("CLAUDE_TIMEOUT_SEC", "180"))
+CLAUDE_BIN = os.environ.get("CLAUDE_BIN", "claude")
+CLAUDE_MODEL = os.environ.get("CLAUDE_MODEL", "")
+ALLOWED_TOOLS = os.environ.get(
+    "CLAUDE_ALLOWED_TOOLS", "WebSearch,WebFetch,Read,Write,Edit,Glob,Grep"
+)
+MAX_AUDIO_BYTES = 10 * 1024 * 1024  # about 5 minutes of 16 kHz audio
+FAKE_MODE = os.environ.get("PENDANT_FAKE_SPEECH") == "1"  # tests only
+
+VOICE_STYLE = """You are the voice assistant inside a small wearable pendant.
+Your replies are spoken aloud through a tiny speaker and shown on a small round screen.
+- Answer in one to three short sentences unless the user asks for more detail.
+- Plain spoken English only: no markdown, lists, headings, emoji, or URLs.
+- Say numbers, times, and units the way a person would say them out loud.
+- If the request was misheard or unclear, ask one short clarifying question.
+- When the user asks you to remember something, save it in notes/ in your working
+  folder, and check notes/ when a question might depend on something saved there."""
+
+if not TOKEN and not FAKE_MODE:
+    raise SystemExit("PENDANT_TOKEN is not set")
+
+for d in (AUDIO_DIR, WORKSPACE, WORKSPACE / "notes"):
+    d.mkdir(parents=True, exist_ok=True)
+
+app = FastAPI(title="Pendant server")
+_claude_lock = threading.Lock()
+_whisper = None
+_whisper_lock = threading.Lock()
+
+
+def check_auth(authorization: str | None) -> None:
+    expected = f"Bearer {TOKEN}"
+    if not authorization or not secrets.compare_digest(authorization, expected):
+        raise HTTPException(status_code=401, detail="bad or missing token")
+
+
+# ---------- speech to text ----------
+def transcribe(wav_path: pathlib.Path) -> str:
+    if FAKE_MODE:
+        return wav_path.with_suffix(".txt").read_text() if wav_path.with_suffix(".txt").exists() else "test request"
+    global _whisper
+    with _whisper_lock:
+        if _whisper is None:
+            from faster_whisper import WhisperModel
+
+            _whisper = WhisperModel(WHISPER_MODEL, device="cpu", compute_type="int8")
+        segments, _ = _whisper.transcribe(str(wav_path), beam_size=1, vad_filter=True)
+        return " ".join(s.text.strip() for s in segments).strip()
+
+
+# ---------- text to speech ----------
+def speak(text: str) -> str:
+    audio_id = uuid.uuid4().hex
+    raw = AUDIO_DIR / f"{audio_id}.raw.wav"
+    out = AUDIO_DIR / f"{audio_id}.wav"
+    if FAKE_MODE:
+        cmd = ["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=1", "-y", str(raw)]
+        subprocess.run(cmd, check=True, timeout=30)
+    else:
+        subprocess.run(
+            [sys.executable, "-m", "piper_tts", "-m", PIPER_VOICE, "-f", str(raw)],
+            input=text, text=True, check=True, timeout=60, capture_output=True,
+        )
+    # resample to what the pendant plays natively (mono 16-bit)
+    subprocess.run(
+        ["ffmpeg", "-loglevel", "error", "-i", str(raw), "-ac", "1", "-ar", str(TTS_SAMPLE_RATE),
+         "-sample_fmt", "s16", "-y", str(out)],
+        check=True, timeout=30,
+    )
+    raw.unlink(missing_ok=True)
+    return audio_id
+
+
+def cleanup_audio(max_age_sec: int = 3600) -> None:
+    cutoff = time.time() - max_age_sec
+    for f in AUDIO_DIR.glob("*.wav"):
+        if f.stat().st_mtime < cutoff:
+            f.unlink(missing_ok=True)
+
+
+# ---------- Claude ----------
+def load_state() -> dict:
+    try:
+        return json.loads(STATE_FILE.read_text())
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
+
+
+def save_state(state: dict) -> None:
+    STATE_FILE.write_text(json.dumps(state))
+
+
+def ask_claude(text: str) -> str:
+    with _claude_lock:
+        state = load_state()
+        args = [
+            CLAUDE_BIN, "-p", text,
+            "--output-format", "json",
+            "--append-system-prompt", VOICE_STYLE,
+            "--allowedTools", ALLOWED_TOOLS,
+        ]
+        if CLAUDE_MODEL:
+            args += ["--model", CLAUDE_MODEL]
+        fresh = time.time() - state.get("last_used", 0) < SESSION_IDLE_SEC
+        if state.get("session_id") and fresh:
+            args += ["--resume", state["session_id"]]
+
+        env = dict(os.environ)
+        env.pop("ANTHROPIC_API_KEY", None)  # never fall back to pay-per-use API billing
+        proc = subprocess.run(
+            args, cwd=WORKSPACE, capture_output=True, text=True,
+            timeout=CLAUDE_TIMEOUT, env=env,
+        )
+        try:
+            result = json.loads(proc.stdout)
+        except json.JSONDecodeError:
+            detail = (proc.stderr or proc.stdout or "no output").strip()[-400:]
+            raise HTTPException(status_code=502, detail=f"Claude failed: {detail}")
+
+        if result.get("is_error"):
+            raise HTTPException(status_code=502, detail=f"Claude error: {result.get('result', '')[:400]}")
+
+        save_state({"session_id": result.get("session_id"), "last_used": time.time()})
+        return (result.get("result") or "").strip()
+
+
+# ---------- routes ----------
+@app.get("/health")
+def health():
+    return {"ok": True}
+
+
+@app.post("/v1/voice")
+async def voice(request: Request, authorization: str | None = Header(default=None)):
+    check_auth(authorization)
+    body = await request.body()
+    if not body:
+        raise HTTPException(status_code=400, detail="empty audio")
+    if len(body) > MAX_AUDIO_BYTES:
+        raise HTTPException(status_code=413, detail="audio too long")
+
+    wav_path = AUDIO_DIR / f"in-{uuid.uuid4().hex}.wav"
+    wav_path.write_bytes(body)
+    try:
+        transcript = await run_in_threadpool(transcribe, wav_path)
+    finally:
+        wav_path.unlink(missing_ok=True)
+
+    if not transcript:
+        reply = "Sorry, I didn't catch that."
+    else:
+        reply = await run_in_threadpool(ask_claude, transcript)
+    audio_id = await run_in_threadpool(speak, reply)
+    await run_in_threadpool(cleanup_audio)
+    return {"transcript": transcript, "reply": reply, "audio_url": f"/v1/audio/{audio_id}.wav"}
+
+
+@app.post("/v1/ask")
+async def ask(request: Request, authorization: str | None = Header(default=None)):
+    check_auth(authorization)
+    try:
+        payload = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="send JSON like {\"text\": \"...\"}")
+    text = (payload.get("text") or "").strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="text is required")
+    reply = await run_in_threadpool(ask_claude, text)
+    out = {"reply": reply}
+    if payload.get("speak"):
+        audio_id = await run_in_threadpool(speak, reply)
+        out["audio_url"] = f"/v1/audio/{audio_id}.wav"
+    return out
+
+
+@app.get("/v1/audio/{name}")
+def audio(name: str, authorization: str | None = Header(default=None)):
+    check_auth(authorization)
+    if not name.endswith(".wav") or "/" in name or ".." in name or len(name) != 36:
+        raise HTTPException(status_code=404)
+    path = AUDIO_DIR / name
+    if not path.exists():
+        raise HTTPException(status_code=404)
+    return FileResponse(path, media_type="audio/wav")
+
+
+@app.post("/v1/reset")
+def reset(authorization: str | None = Header(default=None)):
+    check_auth(authorization)
+    save_state({})
+    return {"ok": True}
