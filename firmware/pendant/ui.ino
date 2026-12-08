@@ -1,0 +1,911 @@
+// ui.ino: every screen of the pendant, built with LVGL to match the Pendant UI design.
+// Runs only on the main loop; the audio/network task talks to it through `state`
+// and the shared data in pendant.ino.
+
+LV_FONT_DECLARE(font_inter_13);
+LV_FONT_DECLARE(font_inter_15);
+LV_FONT_DECLARE(font_inter_17);
+LV_FONT_DECLARE(font_inter_20);
+LV_FONT_DECLARE(font_inter_24);
+LV_FONT_DECLARE(font_inter_34);
+LV_FONT_DECLARE(font_clock_104);
+LV_FONT_DECLARE(font_clock_64);
+LV_FONT_DECLARE(font_icons_26);
+LV_FONT_DECLARE(font_icons_18);
+LV_IMG_DECLARE(orb_teal);
+LV_IMG_DECLARE(orb_coral);
+LV_IMG_DECLARE(orb_amber);
+LV_IMG_DECLARE(orb_blue);
+
+#define ICON_WIFI     "\xEF\x87\xAB"
+#define ICON_MIC      "\xEF\x84\xB0"
+#define ICON_MIC_OFF  "\xEF\x84\xB1"
+#define ICON_MOON     "\xEF\x86\x86"
+#define ICON_GEAR     "\xEF\x80\x93"
+#define ICON_BACK     "\xEF\x81\x93"
+
+#define COL_TEXT   0xF2F2F2
+#define COL_SOFT   0xB4B4BA
+#define COL_DIM    0x9A9AA0
+#define COL_DIMMER 0x8A8A90
+#define COL_LINE   0x222226
+#define COL_TILE   0x1C1C20
+#define COL_BLUE   0x2F6FE0
+#define COL_LINK   0x6FA3FF
+#define COL_GREEN  0x3DDC84
+#define COL_AMBER  0xFFBB3D
+#define COL_NOTE   0x5C97FF
+
+static lv_obj_t *scr[S_COUNT];
+static Scr cur = S_HOME;
+
+static lv_disp_draw_buf_t drawBuf;
+static lv_disp_drv_t dispDrv;
+static lv_indev_drv_t indevDrv;
+
+// widgets that change after they are built
+static lv_obj_t *homeStatus, *homeTime, *homeDate, *homeHint, *homeOrb;
+static lv_obj_t *listenOrb, *ripple1, *ripple2;
+static lv_obj_t *thinkOrb, *thinkSub;
+static lv_obj_t *speakOrb, *speakQ, *speakA, *speakBox;
+static lv_obj_t *quickStatus, *tileBtn[4], *tileIcon[4], *tileLabel[4], *volSlider, *briSlider;
+static lv_obj_t *setWifiVal, *setSleepVal, *setServerVal, *setAboutVal;
+static lv_obj_t *wifiList;
+static lv_obj_t *histList, *detailWhen, *detailQ, *detailA, *detailBox;
+static lv_obj_t *notesList;
+static lv_obj_t *chargeTime, *chargeArc, *chargePct;
+static lv_obj_t *msgText;
+
+// touch / gesture tracking
+static bool screenOff = false, swallowTouch = false;
+static uint32_t lastActivity = 0;
+static bool pressing = false, holdStarted = false, gestureBlocked = false, histAtTop = true;
+static int16_t px0, py0, lastX, lastY;
+static uint32_t pressT0;
+static int pendingSwipe = 0;     // 1 up, 2 down, 3 left, 4 right
+static bool pendingTap = false;
+static int batteryPct = -1;
+static bool charging = false;
+
+// ---------------- small helpers ----------------
+static lv_obj_t *newScreen() {
+  lv_obj_t *s = lv_obj_create(NULL);
+  lv_obj_set_style_bg_color(s, lv_color_black(), 0);
+  lv_obj_set_style_bg_opa(s, LV_OPA_COVER, 0);
+  lv_obj_clear_flag(s, LV_OBJ_FLAG_SCROLLABLE);
+  return s;
+}
+
+static lv_obj_t *mkLabel(lv_obj_t *p, const char *t, const lv_font_t *f, uint32_t color) {
+  lv_obj_t *l = lv_label_create(p);
+  lv_label_set_text(l, t);
+  lv_obj_set_style_text_font(l, f, 0);
+  lv_obj_set_style_text_color(l, lv_color_hex(color), 0);
+  return l;
+}
+
+// A centered text block of fixed width, top edge at y.
+static lv_obj_t *mkCentered(lv_obj_t *p, const char *t, const lv_font_t *f, uint32_t color, int y, int w) {
+  lv_obj_t *l = mkLabel(p, t, f, color);
+  lv_obj_set_width(l, w);
+  lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
+  lv_label_set_long_mode(l, LV_LABEL_LONG_WRAP);
+  lv_obj_align(l, LV_ALIGN_TOP_MID, 0, y);
+  return l;
+}
+
+static lv_obj_t *mkBox(lv_obj_t *p) {   // plain invisible container
+  lv_obj_t *o = lv_obj_create(p);
+  lv_obj_remove_style_all(o);
+  return o;
+}
+
+static void mkPill(lv_obj_t *p, int y) {
+  lv_obj_t *o = mkBox(p);
+  lv_obj_set_size(o, 28, 4);
+  lv_obj_set_style_radius(o, 2, 0);
+  lv_obj_set_style_bg_color(o, lv_color_hex(0x3A3A40), 0);
+  lv_obj_set_style_bg_opa(o, LV_OPA_COVER, 0);
+  lv_obj_align(o, LV_ALIGN_TOP_MID, 0, y);
+}
+
+static int orbZoom(int diameter) { return diameter * 256 / 140; }   // orb images are 140 px across
+
+static lv_obj_t *mkOrb(lv_obj_t *p, const lv_img_dsc_t *img, int diameter, int centerY) {
+  lv_obj_t *o = lv_img_create(p);
+  lv_img_set_src(o, img);
+  lv_img_set_antialias(o, true);
+  lv_img_set_zoom(o, orbZoom(diameter));
+  lv_obj_align(o, LV_ALIGN_TOP_MID, 0, centerY - 140);
+  lv_obj_clear_flag(o, LV_OBJ_FLAG_CLICKABLE);
+  return o;
+}
+
+static void zoomExec(void *o, int32_t v) { lv_img_set_zoom((lv_obj_t *)o, v); }
+
+static void loopZoom(lv_obj_t *o, int z1, int z2, int ms) {
+  lv_anim_t a;
+  lv_anim_init(&a);
+  lv_anim_set_var(&a, o);
+  lv_anim_set_exec_cb(&a, zoomExec);
+  lv_anim_set_values(&a, z1, z2);
+  lv_anim_set_time(&a, ms);
+  lv_anim_set_playback_time(&a, ms);
+  lv_anim_set_repeat_count(&a, LV_ANIM_REPEAT_INFINITE);
+  lv_anim_set_path_cb(&a, lv_anim_path_ease_in_out);
+  lv_anim_start(&a);
+}
+
+static const int LISTEN_CY = 186;
+static void rippleExec(void *o, int32_t v) {   // v: 0..1000
+  lv_obj_t *r = (lv_obj_t *)o;
+  int size = 196 + 147 * v / 1000;
+  lv_obj_set_size(r, size, size);
+  lv_obj_align(r, LV_ALIGN_TOP_MID, 0, LISTEN_CY - size / 2);
+  lv_obj_set_style_border_opa(r, (lv_opa_t)(150 * (1000 - v) / 1000), 0);
+}
+
+static lv_obj_t *mkRipple(lv_obj_t *p, int delayMs) {
+  lv_obj_t *r = mkBox(p);
+  lv_obj_set_style_radius(r, LV_RADIUS_CIRCLE, 0);
+  lv_obj_set_style_border_width(r, 2, 0);
+  lv_obj_set_style_border_color(r, lv_color_hex(0xFF6252), 0);
+  rippleExec(r, 0);
+  lv_anim_t a;
+  lv_anim_init(&a);
+  lv_anim_set_var(&a, r);
+  lv_anim_set_exec_cb(&a, rippleExec);
+  lv_anim_set_values(&a, 0, 1000);
+  lv_anim_set_time(&a, 1600);
+  lv_anim_set_delay(&a, delayMs);
+  lv_anim_set_repeat_count(&a, LV_ANIM_REPEAT_INFINITE);
+  lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
+  lv_anim_start(&a);
+  return r;
+}
+
+static lv_obj_t *mkScrollList(lv_obj_t *p, int y, int w, int h) {
+  lv_obj_t *l = mkBox(p);
+  lv_obj_set_size(l, w, h);
+  lv_obj_align(l, LV_ALIGN_TOP_MID, 0, y);
+  lv_obj_set_flex_flow(l, LV_FLEX_FLOW_COLUMN);
+  lv_obj_set_scrollbar_mode(l, LV_SCROLLBAR_MODE_OFF);
+  lv_obj_set_scroll_dir(l, LV_DIR_VER);
+  lv_obj_add_flag(l, LV_OBJ_FLAG_SCROLLABLE);
+  return l;
+}
+
+static lv_obj_t *mkRow(lv_obj_t *list) {   // tappable row with a hairline under it
+  lv_obj_t *r = mkBox(list);
+  lv_obj_set_width(r, lv_pct(100));
+  lv_obj_set_height(r, LV_SIZE_CONTENT);
+  lv_obj_set_style_pad_ver(r, 12, 0);
+  lv_obj_set_style_pad_hor(r, 4, 0);
+  lv_obj_set_style_border_side(r, LV_BORDER_SIDE_BOTTOM, 0);
+  lv_obj_set_style_border_width(r, 1, 0);
+  lv_obj_set_style_border_color(r, lv_color_hex(COL_LINE), 0);
+  lv_obj_set_style_bg_color(r, lv_color_hex(0x18181B), LV_STATE_PRESSED);
+  lv_obj_set_style_bg_opa(r, LV_OPA_COVER, LV_STATE_PRESSED);
+  lv_obj_add_flag(r, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_clear_flag(r, LV_OBJ_FLAG_SCROLLABLE);
+  return r;
+}
+
+static lv_obj_t *mkPillButton(lv_obj_t *p, const char *text, uint32_t bg, int y) {
+  lv_obj_t *b = mkBox(p);
+  lv_obj_set_size(b, LV_SIZE_CONTENT, 48);
+  lv_obj_set_style_pad_hor(b, 26, 0);
+  lv_obj_set_style_radius(b, 24, 0);
+  lv_obj_set_style_bg_color(b, lv_color_hex(bg), 0);
+  lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
+  lv_obj_set_style_bg_opa(b, LV_OPA_70, LV_STATE_PRESSED);
+  lv_obj_add_flag(b, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_align(b, LV_ALIGN_TOP_MID, 0, y);
+  lv_obj_t *l = mkLabel(b, text, &font_inter_17, 0xFFFFFF);
+  lv_obj_center(l);
+  return b;
+}
+
+static void timeText(char *buf, size_t n) {
+  struct tm t;
+  if (getLocalTime(&t, 0)) snprintf(buf, n, "%d:%02d", t.tm_hour % 12 == 0 ? 12 : t.tm_hour % 12, t.tm_min);
+  else snprintf(buf, n, "--:--");
+}
+
+static void dateText(char *buf, size_t n) {
+  static const char *days[] = { "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday" };
+  static const char *mons[] = { "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
+  struct tm t;
+  if (getLocalTime(&t, 0)) snprintf(buf, n, "%s, %s %d", days[t.tm_wday], mons[t.tm_mon], t.tm_mday);
+  else snprintf(buf, n, " ");
+}
+
+static String whenText(time_t when) {
+  if (when < 1700000000) return "";
+  struct tm now, t;
+  time_t nowT = time(nullptr);
+  localtime_r(&nowT, &now);
+  localtime_r(&when, &t);
+  char buf[24];
+  if (t.tm_year == now.tm_year && t.tm_yday == now.tm_yday)
+    snprintf(buf, sizeof(buf), "%d:%02d %s", t.tm_hour % 12 == 0 ? 12 : t.tm_hour % 12, t.tm_min, t.tm_hour < 12 ? "AM" : "PM");
+  else if (t.tm_year == now.tm_year && t.tm_yday == now.tm_yday - 1) snprintf(buf, sizeof(buf), "Yesterday");
+  else {
+    static const char *mons[] = { "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
+    snprintf(buf, sizeof(buf), "%s %d", mons[t.tm_mon], t.tm_mday);
+  }
+  return String(buf);
+}
+
+static String sleepLabel() {
+  if (setSleepSec == 0) return "Never";
+  if (setSleepSec < 60) return String(setSleepSec) + " sec";
+  return String(setSleepSec / 60) + " min";
+}
+
+// ---------------- navigation ----------------
+static void enterScreen(Scr s);
+
+static void go(Scr s, lv_scr_load_anim_t anim) {
+  if (s == cur) return;
+  cur = s;
+  enterScreen(s);
+  lv_scr_load_anim(scr[s], anim, 220, 0, false);
+}
+
+static void startTalk() {
+  if (!setMic) {
+    xSemaphoreTake(dataLock, portMAX_DELAY);
+    errorText = "The microphone is off. Swipe down to turn it on.";
+    xSemaphoreGive(dataLock);
+    state = SHOW_ERROR;
+    return;
+  }
+  if ((state == IDLE || state == SHOW_ERROR) && recStereo) {
+    talkHeld = true;
+    state = LISTENING;
+    xTaskNotifyGive(audioTaskHandle);
+  }
+}
+
+static void stopTalk() { talkHeld = false; }
+
+static void handleSwipe(int dir) {
+  lv_scr_load_anim_t anim = dir == 1 ? LV_SCR_LOAD_ANIM_MOVE_TOP : dir == 2 ? LV_SCR_LOAD_ANIM_MOVE_BOTTOM
+                           : dir == 3 ? LV_SCR_LOAD_ANIM_MOVE_LEFT : LV_SCR_LOAD_ANIM_MOVE_RIGHT;
+  Scr to = cur;
+  switch (cur) {
+    case S_HOME:     to = dir == 2 ? S_QUICK : dir == 1 ? S_HISTORY : dir == 3 ? S_NOTES : S_HOME; break;
+    case S_QUICK:    if (dir == 1) to = S_HOME; break;
+    case S_HISTORY:  if (dir == 4 || (dir == 2 && histAtTop)) to = S_HOME; break;
+    case S_NOTES:    if (dir == 4) to = S_HOME; break;
+    case S_SETTINGS: if (dir == 4) to = S_QUICK; break;
+    case S_WIFI:     if (dir == 4) to = S_SETTINGS; break;
+    case S_DETAIL:   if (dir == 4) to = S_HISTORY; break;
+    case S_CHARGING: to = S_HOME; break;
+    case S_SPEAK:    stopPlayback = true; break;
+    case S_MESSAGE:  state = IDLE; to = S_HOME; break;
+    default: break;
+  }
+  if (to != cur) go(to, anim);
+}
+
+static void wakeScreen() {
+  if (screenOff) {
+    screenOff = false;
+    panel->setBrightness(setBrightness * 255 / 100);
+  }
+  lastActivity = millis();
+}
+
+// ---------------- display + touch drivers ----------------
+static void flushCb(lv_disp_drv_t *d, const lv_area_t *a, lv_color_t *px) {
+  uint32_t w = a->x2 - a->x1 + 1, h = a->y2 - a->y1 + 1;
+  panel->draw16bitRGBBitmap(a->x1, a->y1, (uint16_t *)&px->full, w, h);
+  lv_disp_flush_ready(d);
+}
+
+static void rounderCb(lv_disp_drv_t *d, lv_area_t *a) {   // the panel wants even-aligned areas
+  if (a->x1 % 2) a->x1--;
+  if (a->y1 % 2) a->y1--;
+  if (a->x2 % 2 == 0) a->x2++;
+  if (a->y2 % 2 == 0) a->y2++;
+}
+
+static void touchCb(lv_indev_drv_t *drv, lv_indev_data_t *data) {
+  int16_t x[10], y[10];
+  bool down = touch.getPoint(x, y, touch.getSupportTouchPoint()) > 0;
+  data->point.x = lastX;
+  data->point.y = lastY;
+  data->state = LV_INDEV_STATE_REL;
+
+  if (screenOff || swallowTouch) {   // the first touch only wakes the screen
+    if (down) { wakeScreen(); swallowTouch = true; }
+    else swallowTouch = false;
+    return;
+  }
+  if (down) {
+    lastActivity = millis();
+    lastX = x[0]; lastY = y[0];
+    if (!pressing) {
+      pressing = true; holdStarted = false;
+      px0 = lastX; py0 = lastY; pressT0 = millis();
+      histAtTop = (cur != S_HISTORY) || lv_obj_get_scroll_y(histList) <= 0;
+    }
+    data->point.x = lastX;
+    data->point.y = lastY;
+    data->state = LV_INDEV_STATE_PR;
+    if (!holdStarted && cur == S_HOME && millis() - pressT0 > 380 && abs(lastX - px0) < 18 && abs(lastY - py0) < 18) {
+      holdStarted = true;
+      startTalk();
+    }
+  } else if (pressing) {
+    pressing = false;
+    if (holdStarted) { stopTalk(); holdStarted = false; }
+    else if (!gestureBlocked) {
+      int dx = lastX - px0, dy = lastY - py0;
+      if (max(abs(dx), abs(dy)) >= 50) pendingSwipe = abs(dy) > abs(dx) ? (dy > 0 ? 2 : 1) : (dx > 0 ? 4 : 3);
+      else if (millis() - pressT0 < 400) pendingTap = true;
+    }
+    gestureBlocked = false;
+  }
+}
+
+// ---------------- screens ----------------
+static void buildHome() {
+  lv_obj_t *s = scr[S_HOME] = newScreen();
+  homeOrb = mkOrb(s, &orb_teal, 108, 307);
+  loopZoom(homeOrb, orbZoom(108), orbZoom(115), 2000);
+  mkPill(s, 34);
+  homeStatus = mkCentered(s, "", &font_inter_15, COL_DIM, 52, 300);
+  homeTime = mkCentered(s, "--:--", &font_clock_104, COL_TEXT, 80, 400);
+  homeDate = mkCentered(s, "", &font_inter_20, COL_SOFT, 196, 340);
+  homeHint = mkCentered(s, "Starting...", &font_inter_15, COL_DIM, 379, 300);
+  mkPill(s, 432);
+}
+
+static void buildListen() {
+  lv_obj_t *s = scr[S_LISTEN] = newScreen();
+  ripple1 = mkRipple(s, 0);
+  ripple2 = mkRipple(s, 800);
+  listenOrb = mkOrb(s, &orb_coral, 196, LISTEN_CY);
+  mkCentered(s, "Listening", &font_inter_24, COL_TEXT, 324, 300);
+  mkCentered(s, "Let go to send", &font_inter_15, COL_DIM, 362, 300);
+}
+
+static void buildThink() {
+  lv_obj_t *s = scr[S_THINK] = newScreen();
+  thinkOrb = mkOrb(s, &orb_amber, 150, 173);
+  loopZoom(thinkOrb, orbZoom(135), orbZoom(162), 700);
+  mkCentered(s, "Thinking", &font_inter_24, COL_TEXT, 284, 300);
+  thinkSub = mkCentered(s, "", &font_inter_15, COL_DIM, 322, 300);
+}
+
+static void scrollExec(void *o, int32_t v) { lv_obj_scroll_to_y((lv_obj_t *)o, v, LV_ANIM_OFF); }
+
+static void buildSpeak() {
+  lv_obj_t *s = scr[S_SPEAK] = newScreen();
+  speakOrb = mkOrb(s, &orb_blue, 64, 84);
+  loopZoom(speakOrb, orbZoom(62), orbZoom(72), 350);
+  speakQ = mkCentered(s, "", &font_inter_15, COL_DIMMER, 130, 290);
+  lv_label_set_long_mode(speakQ, LV_LABEL_LONG_DOT);
+  lv_obj_set_height(speakQ, 20);
+  speakBox = mkBox(s);
+  lv_obj_set_size(speakBox, 334, 224);
+  lv_obj_align(speakBox, LV_ALIGN_TOP_MID, 0, 162);
+  lv_obj_set_scrollbar_mode(speakBox, LV_SCROLLBAR_MODE_OFF);
+  lv_obj_set_scroll_dir(speakBox, LV_DIR_VER);
+  lv_obj_clear_flag(speakBox, LV_OBJ_FLAG_CLICKABLE);
+  speakA = mkLabel(speakBox, "", &font_inter_20, COL_TEXT);
+  lv_obj_set_width(speakA, 330);
+  lv_obj_set_style_text_align(speakA, LV_TEXT_ALIGN_CENTER, 0);
+  lv_obj_set_style_text_line_space(speakA, 6, 0);
+  lv_label_set_long_mode(speakA, LV_LABEL_LONG_WRAP);
+  mkCentered(s, "Tap to stop", &font_inter_13, COL_DIMMER, 408, 200);
+}
+
+static void refreshTiles() {
+  bool on[4] = { WiFi.status() == WL_CONNECTED, setMic, setQuiet, false };
+  const char *icons[4] = { ICON_WIFI, setMic ? ICON_MIC : ICON_MIC_OFF, ICON_MOON, ICON_GEAR };
+  const char *labels[4] = { "Wi-Fi", setMic ? "Mic on" : "Mic off", "Quiet", "Settings" };
+  for (int i = 0; i < 4; i++) {
+    lv_obj_set_style_bg_color(tileBtn[i], lv_color_hex(on[i] ? COL_BLUE : COL_TILE), 0);
+    lv_label_set_text(tileIcon[i], icons[i]);
+    lv_label_set_text(tileLabel[i], labels[i]);
+  }
+}
+
+static void tileCb(lv_event_t *e) {
+  int i = (int)(intptr_t)lv_event_get_user_data(e);
+  if (i == 0) go(S_WIFI, LV_SCR_LOAD_ANIM_MOVE_LEFT);
+  else if (i == 1) { setMic = !setMic; saveFlag("mic", setMic); refreshTiles(); }
+  else if (i == 2) { setQuiet = !setQuiet; saveFlag("quiet", setQuiet); refreshTiles(); }
+  else go(S_SETTINGS, LV_SCR_LOAD_ANIM_MOVE_LEFT);
+}
+
+static void sliderCb(lv_event_t *e) {
+  lv_obj_t *sl = lv_event_get_target(e);
+  lv_event_code_t code = lv_event_get_code(e);
+  if (code == LV_EVENT_PRESSED) { gestureBlocked = true; return; }
+  int v = lv_slider_get_value(sl);
+  if (sl == volSlider) {
+    setVolume = v;
+    applyVolume();
+    if (code == LV_EVENT_RELEASED) saveSetting("vol", v);
+  } else {
+    setBrightness = v;
+    panel->setBrightness(v * 255 / 100);
+    if (code == LV_EVENT_RELEASED) saveSetting("bri", v);
+  }
+}
+
+static lv_obj_t *mkSlider(lv_obj_t *p, const char *name, int y, int minV, int maxV, int val) {
+  lv_obj_t *l = mkLabel(p, name, &font_inter_13, COL_DIM);
+  lv_obj_align(l, LV_ALIGN_TOP_LEFT, 83, y + 10);
+  lv_obj_t *sl = lv_slider_create(p);
+  lv_obj_set_size(sl, 210, 36);
+  lv_obj_align(sl, LV_ALIGN_TOP_LEFT, 173, y);
+  lv_slider_set_range(sl, minV, maxV);
+  lv_slider_set_value(sl, val, LV_ANIM_OFF);
+  lv_obj_set_style_bg_color(sl, lv_color_hex(0x26262B), LV_PART_MAIN);
+  lv_obj_set_style_bg_opa(sl, LV_OPA_COVER, LV_PART_MAIN);
+  lv_obj_set_style_radius(sl, 18, LV_PART_MAIN);
+  lv_obj_set_style_bg_color(sl, lv_color_hex(0x3A3A44), LV_PART_INDICATOR);
+  lv_obj_set_style_radius(sl, 18, LV_PART_INDICATOR);
+  lv_obj_set_style_bg_color(sl, lv_color_hex(COL_TEXT), LV_PART_KNOB);
+  lv_obj_set_style_pad_all(sl, 0, LV_PART_KNOB);
+  lv_obj_set_style_shadow_width(sl, 0, LV_PART_KNOB);
+  lv_obj_add_event_cb(sl, sliderCb, LV_EVENT_PRESSED, nullptr);
+  lv_obj_add_event_cb(sl, sliderCb, LV_EVENT_VALUE_CHANGED, nullptr);
+  lv_obj_add_event_cb(sl, sliderCb, LV_EVENT_RELEASED, nullptr);
+  return sl;
+}
+
+static void buildQuick() {
+  lv_obj_t *s = scr[S_QUICK] = newScreen();
+  quickStatus = mkCentered(s, "", &font_inter_15, COL_DIM, 40, 300);
+  for (int i = 0; i < 4; i++) {
+    int cx = 71 + 32 + i * 86;   // four 64 px tiles across 324 px
+    tileBtn[i] = mkBox(s);
+    lv_obj_set_size(tileBtn[i], 64, 64);
+    lv_obj_set_style_radius(tileBtn[i], LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_opa(tileBtn[i], LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_opa(tileBtn[i], LV_OPA_70, LV_STATE_PRESSED);
+    lv_obj_add_flag(tileBtn[i], LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_align(tileBtn[i], LV_ALIGN_TOP_LEFT, cx - 32, 76);
+    lv_obj_add_event_cb(tileBtn[i], tileCb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+    tileIcon[i] = mkLabel(tileBtn[i], "", &font_icons_26, COL_TEXT);
+    lv_obj_center(tileIcon[i]);
+    tileLabel[i] = mkLabel(s, "", &font_inter_13, COL_TEXT);
+    lv_obj_set_width(tileLabel[i], 84);
+    lv_obj_set_style_text_align(tileLabel[i], LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_align(tileLabel[i], LV_ALIGN_TOP_LEFT, cx - 42, 146);
+  }
+  volSlider = mkSlider(s, "Volume", 190, 0, 100, setVolume);
+  briSlider = mkSlider(s, "Brightness", 240, 10, 100, setBrightness);
+  mkPill(s, 432);
+}
+
+static lv_obj_t *mkHeader(lv_obj_t *s, const char *title, lv_event_cb_t backCb) {
+  lv_obj_t *b = mkBox(s);
+  lv_obj_set_size(b, 44, 44);
+  lv_obj_set_style_radius(b, LV_RADIUS_CIRCLE, 0);
+  lv_obj_set_style_bg_color(b, lv_color_hex(COL_TILE), 0);
+  lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
+  lv_obj_set_style_bg_opa(b, LV_OPA_60, LV_STATE_PRESSED);
+  lv_obj_add_flag(b, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_align(b, LV_ALIGN_TOP_LEFT, 96, 56);
+  lv_obj_add_event_cb(b, backCb, LV_EVENT_CLICKED, nullptr);
+  lv_obj_t *ic = mkLabel(b, ICON_BACK, &font_icons_18, COL_TEXT);
+  lv_obj_center(ic);
+  lv_obj_t *t = mkLabel(s, title, &font_inter_24, COL_TEXT);
+  lv_obj_align(t, LV_ALIGN_TOP_LEFT, 150, 64);
+  return t;
+}
+
+static lv_obj_t *addSettingRow(lv_obj_t *list, const char *name, const char *value, lv_event_cb_t cb) {
+  lv_obj_t *r = mkRow(list);
+  lv_obj_t *n = mkLabel(r, name, &font_inter_17, COL_TEXT);
+  lv_obj_align(n, LV_ALIGN_LEFT_MID, 0, 0);
+  lv_obj_t *v = mkLabel(r, value, &font_inter_15, COL_DIMMER);
+  lv_obj_align(v, LV_ALIGN_RIGHT_MID, 0, 0);
+  if (cb) lv_obj_add_event_cb(r, cb, LV_EVENT_CLICKED, nullptr);
+  else lv_obj_clear_flag(r, LV_OBJ_FLAG_CLICKABLE);
+  return v;
+}
+
+static void refreshSettings() {
+  lv_label_set_text(setWifiVal, WiFi.status() == WL_CONNECTED ? WiFi.SSID().c_str() : "Not connected");
+  lv_label_set_text(setSleepVal, sleepLabel().c_str());
+  lv_label_set_text(setServerVal, serverOk ? "Connected" : "Not checked");
+  String about = String("v") + FW_VERSION;
+  if (WiFi.status() == WL_CONNECTED) about += " · " + WiFi.localIP().toString();
+  lv_label_set_text(setAboutVal, about.c_str());
+}
+
+static void buildSettings() {
+  lv_obj_t *s = scr[S_SETTINGS] = newScreen();
+  mkHeader(s, "Settings", [](lv_event_t *) { go(S_QUICK, LV_SCR_LOAD_ANIM_MOVE_RIGHT); });
+  lv_obj_t *list = mkScrollList(s, 112, 320, 288);
+  setWifiVal = addSettingRow(list, "Wi-Fi", "", [](lv_event_t *) { go(S_WIFI, LV_SCR_LOAD_ANIM_MOVE_LEFT); });
+  addSettingRow(list, "Voice", "Ryan", nullptr);
+  addSettingRow(list, "Talk with", "Hold screen", nullptr);
+  setSleepVal = addSettingRow(list, "Screen off after", "", [](lv_event_t *) {
+    static const int opts[] = { 15, 30, 60, 300, 0 };
+    int idx = 0;
+    for (int i = 0; i < 5; i++) if (opts[i] == setSleepSec) idx = i;
+    setSleepSec = opts[(idx + 1) % 5];
+    saveSetting("sleep", setSleepSec);
+    refreshSettings();
+  });
+  setServerVal = addSettingRow(list, "Server", "", nullptr);
+  setAboutVal = addSettingRow(list, "About", "", nullptr);
+}
+
+static void refreshWifiList() {
+  lv_obj_clean(wifiList);
+  std::vector<String> nets = knownNetworks();
+  String connected = WiFi.status() == WL_CONNECTED ? WiFi.SSID() : String("");
+  if (nets.empty()) {
+    lv_obj_t *l = mkLabel(wifiList, "No saved networks yet.", &font_inter_15, COL_DIM);
+    lv_obj_set_style_pad_top(l, 12, 0);
+  }
+  for (auto &n : nets) {
+    lv_obj_t *r = mkRow(wifiList);
+    lv_obj_clear_flag(r, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_t *name = mkLabel(r, n.c_str(), &font_inter_17, COL_TEXT);
+    lv_label_set_long_mode(name, LV_LABEL_LONG_DOT);
+    lv_obj_set_width(name, 210);
+    lv_obj_align(name, LV_ALIGN_LEFT_MID, 0, 0);
+    bool isOn = n == connected;
+    lv_obj_t *st = mkLabel(r, isOn ? "Connected" : "Saved", &font_inter_13, isOn ? COL_GREEN : COL_DIMMER);
+    lv_obj_align(st, LV_ALIGN_RIGHT_MID, 0, 0);
+  }
+}
+
+static void buildWifi() {
+  lv_obj_t *s = scr[S_WIFI] = newScreen();
+  mkHeader(s, "Wi-Fi", [](lv_event_t *) { go(S_SETTINGS, LV_SCR_LOAD_ANIM_MOVE_RIGHT); });
+  wifiList = mkScrollList(s, 112, 320, 196);
+  lv_obj_t *b = mkPillButton(s, "Add a network", COL_BLUE, 322);
+  lv_obj_add_event_cb(b, [](lv_event_t *) { portalOpenRequest = true; }, LV_EVENT_CLICKED, nullptr);
+}
+
+static void buildSetup() {
+  lv_obj_t *s = scr[S_SETUP] = newScreen();
+  lv_obj_t *c = mkBox(s);
+  lv_obj_set_size(c, 76, 76);
+  lv_obj_set_style_radius(c, LV_RADIUS_CIRCLE, 0);
+  lv_obj_set_style_bg_color(c, lv_color_hex(0x10213F), 0);
+  lv_obj_set_style_bg_opa(c, LV_OPA_COVER, 0);
+  lv_obj_align(c, LV_ALIGN_TOP_MID, 0, 68);
+  lv_obj_t *ic = mkLabel(c, ICON_WIFI, &font_icons_26, COL_LINK);
+  lv_obj_center(ic);
+  mkCentered(s, "Wi-Fi setup", &font_inter_24, COL_TEXT, 164, 300);
+  mkCentered(s, "On your phone, join the Wi-Fi network", &font_inter_15, COL_SOFT, 204, 300);
+  mkCentered(s, SETUP_AP_NAME, &font_inter_20, COL_LINK, 250, 300);
+  mkCentered(s, "A setup page opens. Pick a network and enter its password.", &font_inter_15, COL_DIM, 282, 290);
+  lv_obj_t *b = mkPillButton(s, "Cancel", COL_TILE, 338);
+  lv_obj_add_event_cb(b, [](lv_event_t *) { portalCloseRequest = true; }, LV_EVENT_CLICKED, nullptr);
+}
+
+static void openDetail(int idx) {
+  xSemaphoreTake(dataLock, portMAX_DELAY);
+  if (idx >= 0 && idx < (int)historyItems.size()) {
+    lv_label_set_text(detailWhen, whenText(historyItems[idx].t).c_str());
+    lv_label_set_text(detailQ, historyItems[idx].q.c_str());
+    lv_label_set_text(detailA, historyItems[idx].a.c_str());
+  }
+  xSemaphoreGive(dataLock);
+  lv_obj_scroll_to_y(detailBox, 0, LV_ANIM_OFF);
+  go(S_DETAIL, LV_SCR_LOAD_ANIM_MOVE_LEFT);
+}
+
+static void refreshHistory() {
+  lv_obj_clean(histList);
+  xSemaphoreTake(dataLock, portMAX_DELAY);
+  std::vector<HistoryItem> items = historyItems;
+  xSemaphoreGive(dataLock);
+  if (items.empty()) {
+    lv_obj_t *l = mkLabel(histList, historyReady ? "No conversations yet." : "Loading...", &font_inter_15, COL_DIM);
+    lv_obj_set_width(l, lv_pct(100));
+    lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_pad_top(l, 40, 0);
+    return;
+  }
+  for (size_t i = 0; i < items.size(); i++) {
+    lv_obj_t *r = mkRow(histList);
+    lv_obj_t *q = mkLabel(r, items[i].q.c_str(), &font_inter_17, COL_TEXT);
+    lv_label_set_long_mode(q, LV_LABEL_LONG_DOT);
+    lv_obj_set_size(q, 236, 22);
+    lv_obj_align(q, LV_ALIGN_TOP_LEFT, 0, 0);
+    lv_obj_t *w = mkLabel(r, whenText(items[i].t).c_str(), &font_inter_13, COL_DIMMER);
+    lv_obj_align(w, LV_ALIGN_TOP_RIGHT, 0, 3);
+    lv_obj_t *a = mkLabel(r, items[i].a.c_str(), &font_inter_15, COL_DIM);
+    lv_label_set_long_mode(a, LV_LABEL_LONG_DOT);
+    lv_obj_set_size(a, 322, 40);
+    lv_obj_align(a, LV_ALIGN_TOP_LEFT, 0, 26);
+    lv_obj_set_height(r, 66 + 24);
+    lv_obj_add_event_cb(r, [](lv_event_t *e) { openDetail((int)(intptr_t)lv_event_get_user_data(e)); }, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+  }
+}
+
+static void buildHistory() {
+  lv_obj_t *s = scr[S_HISTORY] = newScreen();
+  mkPill(s, 30);
+  mkCentered(s, "History", &font_inter_24, COL_TEXT, 48, 300);
+  histList = mkScrollList(s, 86, 330, 300);
+}
+
+static void buildDetail() {
+  lv_obj_t *s = scr[S_DETAIL] = newScreen();
+  detailWhen = mkHeader(s, "", [](lv_event_t *) { go(S_HISTORY, LV_SCR_LOAD_ANIM_MOVE_RIGHT); });
+  lv_obj_set_style_text_font(detailWhen, &font_inter_13, 0);
+  lv_obj_set_style_text_color(detailWhen, lv_color_hex(COL_DIMMER), 0);
+  lv_obj_align(detailWhen, LV_ALIGN_TOP_LEFT, 152, 71);
+  detailBox = mkScrollList(s, 112, 320, 288);
+  lv_obj_set_style_pad_row(detailBox, 12, 0);
+  detailQ = mkLabel(detailBox, "", &font_inter_15, COL_DIM);
+  lv_obj_set_width(detailQ, 316);
+  lv_label_set_long_mode(detailQ, LV_LABEL_LONG_WRAP);
+  detailA = mkLabel(detailBox, "", &font_inter_20, COL_TEXT);
+  lv_obj_set_width(detailA, 316);
+  lv_obj_set_style_text_line_space(detailA, 6, 0);
+  lv_label_set_long_mode(detailA, LV_LABEL_LONG_WRAP);
+}
+
+static void refreshNotes() {
+  lv_obj_clean(notesList);
+  xSemaphoreTake(dataLock, portMAX_DELAY);
+  std::vector<NoteItem> items = noteItems;
+  xSemaphoreGive(dataLock);
+  if (items.empty()) {
+    lv_obj_t *l = mkLabel(notesList, notesReady ? "Nothing saved yet." : "Loading...", &font_inter_15, COL_DIM);
+    lv_obj_set_width(l, lv_pct(100));
+    lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_pad_top(l, 40, 0);
+    return;
+  }
+  for (size_t i = 0; i < items.size(); i++) {
+    lv_obj_t *r = mkRow(notesList);
+    lv_obj_clear_flag(r, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_t *dot = mkBox(r);
+    lv_obj_set_size(dot, 10, 10);
+    lv_obj_set_style_radius(dot, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(dot, lv_color_hex(i < 2 ? COL_AMBER : COL_NOTE), 0);
+    lv_obj_set_style_bg_opa(dot, LV_OPA_COVER, 0);
+    lv_obj_align(dot, LV_ALIGN_TOP_LEFT, 0, 6);
+    lv_obj_t *col = mkBox(r);
+    lv_obj_set_size(col, 290, LV_SIZE_CONTENT);
+    lv_obj_align(col, LV_ALIGN_TOP_LEFT, 22, 0);
+    lv_obj_set_flex_flow(col, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(col, 3, 0);
+    lv_obj_t *t = mkLabel(col, items[i].text.c_str(), &font_inter_17, COL_TEXT);
+    lv_obj_set_width(t, 290);
+    lv_label_set_long_mode(t, LV_LABEL_LONG_WRAP);
+    lv_obj_t *m = mkLabel(col, items[i].meta.c_str(), &font_inter_13, COL_DIMMER);
+    lv_obj_set_width(m, 290);
+    lv_obj_set_height(r, LV_SIZE_CONTENT);
+  }
+}
+
+static void buildNotes() {
+  lv_obj_t *s = scr[S_NOTES] = newScreen();
+  mkCentered(s, "Notes", &font_inter_24, COL_TEXT, 50, 300);
+  mkCentered(s, "Say \xE2\x80\x9Cremember that\xE2\x80\xA6\xE2\x80\x9D to add one", &font_inter_13, COL_DIMMER, 82, 300);
+  notesList = mkScrollList(s, 106, 320, 280);
+}
+
+static void buildCharging() {
+  lv_obj_t *s = scr[S_CHARGING] = newScreen();
+  chargeTime = mkCentered(s, "--:--", &font_clock_64, COL_TEXT, 100, 300);
+  chargeArc = lv_arc_create(s);
+  lv_obj_set_size(chargeArc, 160, 160);
+  lv_obj_align(chargeArc, LV_ALIGN_TOP_MID, 0, 196);
+  lv_arc_set_rotation(chargeArc, 270);
+  lv_arc_set_bg_angles(chargeArc, 0, 360);
+  lv_arc_set_range(chargeArc, 0, 100);
+  lv_obj_remove_style(chargeArc, NULL, LV_PART_KNOB);
+  lv_obj_clear_flag(chargeArc, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_set_style_arc_width(chargeArc, 10, LV_PART_MAIN);
+  lv_obj_set_style_arc_color(chargeArc, lv_color_hex(COL_TILE), LV_PART_MAIN);
+  lv_obj_set_style_arc_width(chargeArc, 10, LV_PART_INDICATOR);
+  lv_obj_set_style_arc_color(chargeArc, lv_color_hex(COL_GREEN), LV_PART_INDICATOR);
+  chargePct = mkCentered(s, "", &font_inter_34, COL_TEXT, 248, 140);
+  mkCentered(s, "Charging", &font_inter_15, COL_GREEN, 292, 140);
+}
+
+static void buildMessage() {
+  lv_obj_t *s = scr[S_MESSAGE] = newScreen();
+  mkOrb(s, &orb_coral, 64, 110);
+  mkCentered(s, "Something went wrong", &font_inter_24, COL_TEXT, 170, 320);
+  msgText = mkCentered(s, "", &font_inter_17, COL_SOFT, 212, 300);
+  mkCentered(s, "Tap to dismiss", &font_inter_13, COL_DIMMER, 400, 200);
+}
+
+static void autoScrollAnswer() {
+  lv_anim_del(speakBox, scrollExec);
+  lv_obj_scroll_to_y(speakBox, 0, LV_ANIM_OFF);
+  lv_obj_update_layout(speakBox);
+  int extra = lv_obj_get_scroll_bottom(speakBox);
+  if (extra <= 0) return;
+  String a = lv_label_get_text(speakA);
+  lv_anim_t an;
+  lv_anim_init(&an);
+  lv_anim_set_var(&an, speakBox);
+  lv_anim_set_exec_cb(&an, scrollExec);
+  lv_anim_set_values(&an, 0, extra);
+  lv_anim_set_delay(&an, 2500);
+  lv_anim_set_time(&an, max(2000, (int)a.length() * 55));
+  lv_anim_set_path_cb(&an, lv_anim_path_linear);
+  lv_anim_start(&an);
+}
+
+static void enterScreen(Scr s) {
+  switch (s) {
+    case S_QUICK:
+      refreshTiles();
+      lv_slider_set_value(volSlider, setVolume, LV_ANIM_OFF);
+      lv_slider_set_value(briSlider, setBrightness, LV_ANIM_OFF);
+      break;
+    case S_SETTINGS: refreshSettings(); break;
+    case S_WIFI: refreshWifiList(); break;
+    case S_HISTORY: historyReady = false; wantHistory = true; refreshHistory(); break;
+    case S_NOTES: notesReady = false; wantNotes = true; refreshNotes(); break;
+    case S_SPEAK: {
+      xSemaphoreTake(dataLock, portMAX_DELAY);
+      lv_label_set_text(speakQ, questionText.c_str());
+      lv_label_set_text(speakA, answerText.c_str());
+      xSemaphoreGive(dataLock);
+      autoScrollAnswer();
+      break;
+    }
+    case S_MESSAGE: {
+      xSemaphoreTake(dataLock, portMAX_DELAY);
+      lv_label_set_text(msgText, errorText.c_str());
+      xSemaphoreGive(dataLock);
+      break;
+    }
+    default: break;
+  }
+}
+
+// ---------------- public: init + loop ----------------
+static void lvTick(void *) { lv_tick_inc(2); }
+
+void uiInit() {
+  if (!panel->begin()) Serial.println("Display init failed");
+  panel->fillScreen(0x0000);
+  panel->setBrightness(setBrightness * 255 / 100);
+
+  lv_init();
+  const uint32_t lines = 48;
+  lv_color_t *b1 = (lv_color_t *)heap_caps_malloc(LCD_WIDTH * lines * sizeof(lv_color_t), MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+  lv_color_t *b2 = (lv_color_t *)heap_caps_malloc(LCD_WIDTH * lines * sizeof(lv_color_t), MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+  lv_disp_draw_buf_init(&drawBuf, b1, b2, LCD_WIDTH * lines);
+  lv_disp_drv_init(&dispDrv);
+  dispDrv.hor_res = LCD_WIDTH;
+  dispDrv.ver_res = LCD_HEIGHT;
+  dispDrv.flush_cb = flushCb;
+  dispDrv.rounder_cb = rounderCb;
+  dispDrv.draw_buf = &drawBuf;
+  lv_disp_t *disp = lv_disp_drv_register(&dispDrv);
+  lv_theme_t *th = lv_theme_default_init(disp, lv_color_hex(COL_BLUE), lv_color_hex(0xFF6252), true, &font_inter_15);
+  lv_disp_set_theme(disp, th);
+
+  lv_indev_drv_init(&indevDrv);
+  indevDrv.type = LV_INDEV_TYPE_POINTER;
+  indevDrv.read_cb = touchCb;
+  lv_indev_drv_register(&indevDrv);
+
+  const esp_timer_create_args_t tickArgs = { .callback = &lvTick, .name = "lv_tick" };
+  esp_timer_handle_t tickTimer;
+  esp_timer_create(&tickArgs, &tickTimer);
+  esp_timer_start_periodic(tickTimer, 2000);
+
+  buildHome(); buildListen(); buildThink(); buildSpeak(); buildQuick(); buildSettings();
+  buildWifi(); buildSetup(); buildHistory(); buildDetail(); buildNotes(); buildCharging(); buildMessage();
+  lv_scr_load(scr[S_HOME]);
+  cur = S_HOME;
+  lastActivity = millis();
+  lv_timer_handler();
+}
+
+void uiLoop() {
+  static State lastState = BOOTING;
+  static uint32_t lastTick = 0, lastPmu = 0;
+  static bool bootWasDown = false;
+  static float levelSmooth = 0;
+  uint32_t now = millis();
+
+  lv_timer_handler();
+
+  // PWR button: Wi-Fi setup
+  if (pmuOk && now - lastPmu > 200) {
+    lastPmu = now;
+    pmu.getIrqStatus();
+    if (pmu.isPekeyShortPressIrq()) {
+      wakeScreen();
+      if (portalActive) portalCloseRequest = true; else portalOpenRequest = true;
+    }
+    pmu.clearIrqStatus();
+  }
+
+  // BOOT button: push to talk from anywhere
+  bool bootDown = digitalRead(BOOT_BTN_PIN) == LOW;
+  if (bootDown && !bootWasDown) { wakeScreen(); startTalk(); }
+  if (!bootDown && bootWasDown) stopTalk();
+  bootWasDown = bootDown;
+
+  // gestures
+  if (pendingSwipe) { int d = pendingSwipe; pendingSwipe = 0; handleSwipe(d); }
+  if (pendingTap) {
+    pendingTap = false;
+    if (cur == S_SPEAK) stopPlayback = true;
+    else if (cur == S_MESSAGE) { state = IDLE; go(S_HOME, LV_SCR_LOAD_ANIM_FADE_ON); }
+    else if (cur == S_CHARGING) go(S_HOME, LV_SCR_LOAD_ANIM_FADE_ON);
+  }
+
+  // follow the audio/network task
+  State st = state;
+  if (st != lastState) {
+    if (st != IDLE && st != NO_WIFI) wakeScreen();
+    switch (st) {
+      case LISTENING: go(S_LISTEN, LV_SCR_LOAD_ANIM_FADE_ON); break;
+      case THINKING: go(S_THINK, LV_SCR_LOAD_ANIM_FADE_ON); break;
+      case SPEAKING: go(S_SPEAK, LV_SCR_LOAD_ANIM_FADE_ON); break;
+      case SHOW_ERROR: go(S_MESSAGE, LV_SCR_LOAD_ANIM_FADE_ON); enterScreen(S_MESSAGE); break;
+      case WIFI_SETUP: go(S_SETUP, LV_SCR_LOAD_ANIM_FADE_ON); break;
+      case IDLE:
+      case NO_WIFI:
+        if (cur == S_LISTEN || cur == S_THINK || cur == S_SPEAK || cur == S_SETUP || cur == S_MESSAGE)
+          go(S_HOME, LV_SCR_LOAD_ANIM_FADE_ON);
+        break;
+      default: break;
+    }
+    lastState = st;
+  }
+  if (historyFresh) { historyFresh = false; if (cur == S_HISTORY) refreshHistory(); }
+  if (notesFresh) { notesFresh = false; if (cur == S_NOTES) refreshNotes(); }
+
+  // the listening orb follows your voice
+  if (cur == S_LISTEN) {
+    levelSmooth = levelSmooth * 0.7f + micLevel * 0.3f;
+    lv_img_set_zoom(listenOrb, orbZoom(186 + (int)(levelSmooth * 46)));
+  }
+
+  // once a second: clock, battery, status text
+  if (now - lastTick > 1000) {
+    lastTick = now;
+    char t[16], d[40];
+    timeText(t, sizeof(t));
+    dateText(d, sizeof(d));
+    lv_label_set_text(homeTime, t);
+    lv_label_set_text(homeDate, d);
+    lv_label_set_text(chargeTime, t);
+    if (pmuOk) { batteryPct = pmu.getBatteryPercent(); charging = pmu.isCharging(); }
+    String status = batteryPct >= 0 ? String(batteryPct) + "%" + (charging ? " charging" : "") : String("");
+    String net = WiFi.status() == WL_CONNECTED ? WiFi.SSID() : String("No Wi-Fi");
+    lv_label_set_text(homeStatus, (status + "  \xC2\xB7  " + net).c_str());
+    lv_label_set_text(quickStatus, (String(t) + "  \xC2\xB7  " + status).c_str());
+    lv_label_set_text(homeHint, st == NO_WIFI ? "Connecting to Wi-Fi..." : setMic ? "Hold to talk" : "Microphone is off");
+    if (batteryPct >= 0) {
+      lv_arc_set_value(chargeArc, batteryPct);
+      lv_label_set_text(chargePct, (String(batteryPct) + "%").c_str());
+    }
+    if (cur == S_CHARGING && !charging) go(S_HOME, LV_SCR_LOAD_ANIM_FADE_ON);
+  }
+
+  // screen sleep (the charging screen stays up while plugged in)
+  bool idle = (st == IDLE || st == NO_WIFI) && !portalActive && !pressing;
+  if (idle && setSleepSec > 0 && !screenOff && now - lastActivity > (uint32_t)setSleepSec * 1000) {
+    if (charging && cur != S_CHARGING) {
+      go(S_CHARGING, LV_SCR_LOAD_ANIM_FADE_ON);
+      lastActivity = now;
+    } else if (!charging) {
+      screenOff = true;
+      panel->setBrightness(0);
+      if (cur != S_HOME) { cur = S_HOME; lv_scr_load(scr[S_HOME]); }
+    }
+  }
+}

@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Builds the pendant firmware and flashes it to the board (Mac).
 # Usage:  bash firmware/flash.sh          build + upload
-#         bash firmware/flash.sh log      show the board's log afterwards
+#         bash firmware/flash.sh log      also show the board's log afterwards
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 export PATH="$HOME/pendant/bin:$PATH"
-LIBS="$HOME/pendant/wsc/examples/arduino/libraries"
+WS_LIBS="$HOME/pendant/wsc/examples/arduino/libraries"
+LIBS="$HOME/pendant/libs"   # our copy of Waveshare's libraries, with our LVGL settings
 FQBN="esp32:esp32:esp32s3:FlashSize=32M,PartitionScheme=app5M_fat24M_32MB,PSRAM=opi,CDCOnBoot=cdc"
 
 if [[ ! -f "$HERE/pendant/config.h" ]]; then
@@ -14,7 +15,17 @@ if [[ ! -f "$HERE/pendant/config.h" ]]; then
   echo "  open -e \"$HERE/pendant/config.h\""
   exit 1
 fi
-[[ -d "$LIBS" ]] || { echo "Waveshare libraries not found at $LIBS"; exit 1; }
+[[ -d "$WS_LIBS" ]] || { echo "Waveshare libraries not found at $WS_LIBS"; exit 1; }
+
+# Our library folder: Waveshare's libraries, with LVGL allowed to use the big PSRAM.
+mkdir -p "$LIBS"
+rsync -a --delete --exclude ArduinoJson "$WS_LIBS/" "$LIBS/"
+sed -i '' -e 's/^#define LV_MEM_CUSTOM 0/#define LV_MEM_CUSTOM 1/' -e 's/^    #define LV_THEME_DEFAULT_DARK 0/    #define LV_THEME_DEFAULT_DARK 1/' "$LIBS/lv_conf.h"
+if [[ ! -d "$LIBS/ArduinoJson" ]]; then
+  echo "Installing ArduinoJson..."
+  arduino-cli lib install ArduinoJson >/dev/null
+  cp -R "$HOME/Documents/Arduino/libraries/ArduinoJson" "$LIBS/ArduinoJson"
+fi
 
 PORT=$(ls /dev/cu.usbmodem* 2>/dev/null | head -1 || true)
 [[ -n "$PORT" ]] || { echo "Board not found. Check the USB cable, or do the BOOT-button routine."; exit 1; }

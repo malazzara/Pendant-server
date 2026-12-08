@@ -11,3 +11,4 @@
 #define SPEAKER_VOLUME 80   // 0-100
 #define MIC_GAIN       GAIN_18DB   // GAIN_0DB ... GAIN_37_5DB; raise if your voice is too quiet
 #define SCREEN_BRIGHTNESS 180      // 0-255
+#define TIMEZONE "EST5EDT,M3.2.0,M11.1.0"   // US Eastern; Central: "CST6CDT,M3.2.0,M11.1.0"

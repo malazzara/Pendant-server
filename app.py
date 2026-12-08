@@ -8,6 +8,8 @@ Endpoints (all but /health need header  Authorization: Bearer <PENDANT_TOKEN>):
                                -> {"reply", "audio_url"?}
   GET  /v1/audio/<id>.wav      -> spoken reply (WAV)
   POST /v1/reset               -> start a fresh conversation
+  GET  /v1/history?limit=N     -> {"items": [{"q", "a", "t"}]} newest first (t = unix time)
+  GET  /v1/notes               -> {"items": [{"text", "meta"}]} what Claude saved in notes/
 """
 
 import json
@@ -29,6 +31,7 @@ DATA = pathlib.Path(os.environ.get("PENDANT_DATA", "/var/lib/pendant"))
 AUDIO_DIR = DATA / "audio"
 WORKSPACE = DATA / "workspace"
 STATE_FILE = DATA / "session.json"
+HISTORY_FILE = DATA / "history.jsonl"
 
 WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "base.en")
 PIPER_VOICE = os.environ.get("PIPER_VOICE", str(DATA / "voices" / "en_US-ryan-medium.onnx"))
@@ -160,6 +163,46 @@ def ask_claude(text: str) -> str:
         return (result.get("result") or "").strip()
 
 
+# ---------- history + notes ----------
+_history_lock = threading.Lock()
+
+
+def log_exchange(question: str, answer: str) -> None:
+    with _history_lock, HISTORY_FILE.open("a") as f:
+        f.write(json.dumps({"q": question, "a": answer, "t": int(time.time())}) + "\n")
+
+
+def read_history(limit: int) -> list:
+    try:
+        lines = HISTORY_FILE.read_text().splitlines()
+    except FileNotFoundError:
+        return []
+    items = []
+    for line in reversed(lines[-limit:]):
+        try:
+            items.append(json.loads(line))
+        except json.JSONDecodeError:
+            pass
+    return items
+
+
+def read_notes(limit: int = 40) -> list:
+    notes_dir = WORKSPACE / "notes"
+    files = sorted(notes_dir.glob("*.md"), key=lambda f: f.stat().st_mtime, reverse=True)
+    items = []
+    for f in files:
+        topic = f.stem.replace("-", " ").replace("_", " ").strip().capitalize()
+        for line in f.read_text(errors="replace").splitlines():
+            line = line.strip()
+            if line.startswith(("- ", "* ")):
+                text = line[2:].strip()
+                if text:
+                    items.append({"text": text, "meta": topic})
+            if len(items) >= limit:
+                return items
+    return items
+
+
 # ---------- routes ----------
 @app.get("/health")
 def health():
@@ -186,6 +229,7 @@ async def voice(request: Request, authorization: str | None = Header(default=Non
         reply = "Sorry, I didn't catch that."
     else:
         reply = await run_in_threadpool(ask_claude, transcript)
+        log_exchange(transcript, reply)
     audio_id = await run_in_threadpool(speak, reply)
     await run_in_threadpool(cleanup_audio)
     return {"transcript": transcript, "reply": reply, "audio_url": f"/v1/audio/{audio_id}.wav"}
@@ -202,6 +246,7 @@ async def ask(request: Request, authorization: str | None = Header(default=None)
     if not text:
         raise HTTPException(status_code=400, detail="text is required")
     reply = await run_in_threadpool(ask_claude, text)
+    log_exchange(text, reply)
     out = {"reply": reply}
     if payload.get("speak"):
         audio_id = await run_in_threadpool(speak, reply)
@@ -225,3 +270,15 @@ def reset(authorization: str | None = Header(default=None)):
     check_auth(authorization)
     save_state({})
     return {"ok": True}
+
+
+@app.get("/v1/history")
+def history(limit: int = 30, authorization: str | None = Header(default=None)):
+    check_auth(authorization)
+    return {"items": read_history(max(1, min(limit, 200)))}
+
+
+@app.get("/v1/notes")
+def notes(authorization: str | None = Header(default=None)):
+    check_auth(authorization)
+    return {"items": read_notes()}

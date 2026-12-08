@@ -42,7 +42,7 @@ echo "==> Creating service user and folders"
 id pendant &>/dev/null || useradd --system --home-dir "$DATA_DIR" --create-home --shell /bin/bash pendant
 mkdir -p "$APP_DIR" "$DATA_DIR/voices" "$DATA_DIR/workspace/notes" /etc/pendant
 cp "$SRC_DIR/app.py" "$APP_DIR/app.py"
-[[ -f "$DATA_DIR/workspace/CLAUDE.md" ]] || cp "$SRC_DIR/workspace-CLAUDE.md" "$DATA_DIR/workspace/CLAUDE.md"
+cp "$SRC_DIR/workspace-CLAUDE.md" "$DATA_DIR/workspace/CLAUDE.md"
 install -m 755 "$SRC_DIR/pendant-login.sh" /usr/local/bin/pendant-login
 chown -R pendant:pendant "$DATA_DIR"
 
@@ -89,7 +89,8 @@ RestartSec=3
 WantedBy=multi-user.target
 EOF
 systemctl daemon-reload
-systemctl enable --now pendant
+systemctl enable pendant
+systemctl restart pendant
 
 echo "==> Setting up HTTPS for $DOMAIN"
 cat > /etc/caddy/Caddyfile <<EOF
