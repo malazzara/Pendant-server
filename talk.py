@@ -202,6 +202,11 @@ class Talker:
                     while True:  # hand off each finished sentence right away
                         m = re.search(r"[.!?](?=\s)", buf)
                         if not m or m.end() < 12:
+                            # start talking sooner: the very first piece may break at a comma
+                            if not spoken and len(buf) >= 60 and (c := buf.rfind(", ", 25)) > 0:
+                                s, buf = buf[:c + 1].strip(), buf[c + 1:].lstrip()
+                                spoken.append(s); sentences.put(s)
+                                continue
                             break
                         s, buf = buf[:m.end()].strip(), buf[m.end():].lstrip()
                         spoken.append(s); sentences.put(s)

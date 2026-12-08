@@ -288,8 +288,91 @@ void fetchNotes() {
 }
 
 // ---------------- the audio + network task ----------------
+// ---- streaming upload: connect and send your voice while you are still talking ----
+static WiFiClientSecure talkClient;
+volatile size_t recFrames = 0;        // frames captured so far
+volatile bool recDone = false, uploadAbort = false;
+volatile int uploadResult = 0;        // 0 working, 1 sent, -1 failed
+
+String serverHost() {
+  String h = SERVER_URL;
+  h.replace("https://", "");
+  int slash = h.indexOf('/');
+  return slash >= 0 ? h.substring(0, slash) : h;
+}
+
+bool writeAll(const uint8_t *d, size_t n) {
+  size_t off = 0;
+  uint32_t t0 = millis();
+  while (off < n) {
+    int w = talkClient.write(d + off, n - off);
+    if (w > 0) { off += w; t0 = millis(); }
+    else {
+      if (!talkClient.connected() || millis() - t0 > 10000 || uploadAbort) return false;
+      delay(2);
+    }
+  }
+  return true;
+}
+
+bool writeChunk(const uint8_t *d, size_t n) {   // one piece of a chunked HTTP body
+  char head[12];
+  int hl = snprintf(head, sizeof(head), "%x\r\n", (unsigned)n);
+  return writeAll((const uint8_t *)head, hl) && (n == 0 || writeAll(d, n)) && writeAll((const uint8_t *)"\r\n", 2);
+}
+
+void uploaderTask(void *) {
+  static int16_t mono[2048];
+  uint32_t t0 = millis();
+  talkClient.setCACert(LE_ROOT_CAS);
+  talkClient.setHandshakeTimeout(10);
+  String host = serverHost();
+  bool ok = WiFi.status() == WL_CONNECTED && talkClient.connect(host.c_str(), 443, 8000);
+  Serial.printf("Connected to server in %u ms\n", (unsigned)(millis() - t0));
+  if (ok) {
+    String req = String("POST /v1/talk?raw=1 HTTP/1.1\r\nHost: ") + host +
+                 "\r\nAuthorization: Bearer " DEVICE_TOKEN
+                 "\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+    ok = writeAll((const uint8_t *)req.c_str(), req.length());
+  }
+  size_t sent = 0;
+  while (ok) {
+    if (uploadAbort) { ok = false; break; }
+    size_t have = recFrames;
+    if (have > sent) {
+      size_t n = min(have - sent, (size_t)2048);
+      for (size_t i = 0; i < n; i++) mono[i] = recStereo[2 * (sent + i)];   // left microphone
+      ok = writeChunk((const uint8_t *)mono, n * 2);
+      sent += n;
+      continue;
+    }
+    if (recDone) { ok = writeChunk(nullptr, 0); break; }
+    delay(10);
+  }
+  uploadResult = ok ? 1 : -1;
+  vTaskDelete(NULL);
+}
+
+bool readLine(String &out, uint32_t timeoutMs) {
+  out = "";
+  uint32_t t0 = millis();
+  while (millis() - t0 < timeoutMs) {
+    if (talkClient.available()) {
+      char c = talkClient.read();
+      if (c == '\n') return true;
+      if (c != '\r') out += c;
+      t0 = millis();
+    } else if (!talkClient.connected()) return false;
+    else delay(2);
+  }
+  return false;
+}
+
 void handleTalk() {
   static int16_t chunk[1024];   // 512 stereo frames = 32 ms
+  recFrames = 0; recDone = false; uploadAbort = false; uploadResult = 0;
+  xTaskCreatePinnedToCore(uploaderTask, "upload", 12288, nullptr, 4, nullptr, 0);
+
   for (int i = 0; i < 3; i++) i2s.readBytes((char *)chunk, sizeof(chunk));  // drop stale audio and the touch click
   size_t frames = 0;
   uint32_t t0 = millis();
@@ -299,54 +382,62 @@ void handleTalk() {
     size_t n = min(got, MAX_FRAMES - frames);
     memcpy(recStereo + frames * 2, chunk, n * 4);
     frames += n;
+    recFrames = frames;
     int32_t peak = 0;
     for (size_t i = 0; i < n * 2; i++) peak = max(peak, (int32_t)abs(chunk[i]));
     micLevel = min(1.0f, peak / 8000.0f);
   }
   micLevel = 0;
   uint32_t heldMs = millis() - t0;
-  if (heldMs < MIN_REC_MS) { state = IDLE; return; }
-
-  // Use the louder microphone, then even out the volume.
-  uint64_t sumL = 0, sumR = 0;
-  for (size_t i = 0; i < frames; i++) { sumL += abs(recStereo[2 * i]); sumR += abs(recStereo[2 * i + 1]); }
-  int chSel = sumR > sumL ? 1 : 0;
-  int16_t *mono = (int16_t *)(wavBuf + 44);
-  int32_t peak = 1;
-  for (size_t i = 0; i < frames; i++) { mono[i] = recStereo[2 * i + chSel]; peak = max(peak, (int32_t)abs(mono[i])); }
-  float gain = min(10.0f, 28000.0f / peak);
-  for (size_t i = 0; i < frames; i++) mono[i] = (int16_t)constrain((int32_t)(mono[i] * gain), -32767, 32767);
-  Serial.printf("Recorded %u ms, mic %c, peak %d, gain %.1f\n", (unsigned)heldMs, chSel ? 'R' : 'L', (int)peak, gain);
-  writeWavHeader(wavBuf, frames * 2);
+  uint32_t released = millis();
+  if (heldMs < MIN_REC_MS) {   // a tap, not a question: cancel the upload
+    uploadAbort = true;
+    for (int i = 0; i < 1500 && uploadResult == 0; i++) delay(10);
+    talkClient.stop();
+    state = IDLE;
+    return;
+  }
+  recDone = true;
+  Serial.printf("Recorded %u ms\n", (unsigned)heldMs);
 
   xSemaphoreTake(dataLock, portMAX_DELAY);
   questionText = ""; answerText = ""; errorText = "";
   xSemaphoreGive(dataLock);
   questionEpoch++;
   state = THINKING;
-  if (!waitForWifi()) { showError("No Wi-Fi. Swipe down to check Wi-Fi."); return; }
 
-  WiFiClientSecure client;
-  HTTPClient http;
-  beginRequest(http, client, "/v1/talk");
-  http.addHeader("Content-Type", "audio/wav");
-  http.setTimeout(30000);
-  const char *wantHeaders[] = { "Transfer-Encoding" };
-  http.collectHeaders(wantHeaders, 1);
-  int code = http.POST(wavBuf, 44 + frames * 2);
+  for (int i = 0; i < 2000 && uploadResult == 0; i++) delay(10);   // up to 20 s
+  Serial.printf("Upload finished %u ms after you let go\n", (unsigned)(millis() - released));
+  if (uploadResult != 1) {
+    uploadAbort = true;
+    for (int i = 0; i < 1500 && uploadResult == 0; i++) delay(10);
+    talkClient.stop();
+    serverOk = false;
+    showError(WiFi.status() == WL_CONNECTED ? "Can't reach the server." : "No Wi-Fi. Swipe down to check Wi-Fi.");
+    return;
+  }
+
+  // Response: status line, headers, then the streamed answer on the same connection.
+  String line;
+  int code = 0;
+  bool chunked = false;
+  if (readLine(line, 30000) && line.length() >= 12) code = line.substring(9, 12).toInt();
+  while (readLine(line, 10000) && line.length()) {
+    line.toLowerCase();
+    if (line.startsWith("transfer-encoding:") && line.indexOf("chunked") > 0) chunked = true;
+  }
   if (code != 200) {
-    String body = code > 0 ? http.getString() : "";
-    http.end();
-    Serial.printf("Server: %d %s\n", code, body.substring(0, 200).c_str());
+    talkClient.stop();
+    Serial.printf("Server: %d\n", code);
     serverOk = false;
     if (code == 401) showError("The device token doesn't match the server.");
     else if (code == 503) showError("The server has no Claude API key yet.");
-    else if (code < 0) showError("Can't reach the server.");
+    else if (code == 0) showError("Can't reach the server.");
     else showError("Server error " + String(code) + ".");
     return;
   }
   serverOk = true;
-  BodyReader rd(http.getStreamPtr(), http.header("Transfer-Encoding").equalsIgnoreCase("chunked"));
+  BodyReader rd(&talkClient, chunked);
 
   static uint8_t *payload = nullptr;
   const size_t PAYLOAD_MAX = 65536;
@@ -354,7 +445,7 @@ void handleTalk() {
   bool speakerOn = false, finished = false, gotAnswer = false;
   String question, answer;
   stopPlayback = false;
-  uint32_t tStart = millis();
+  uint32_t tStart = released;   // timings below are from when you let go
 
   while (!stopPlayback) {
     uint8_t h[4];
@@ -377,7 +468,7 @@ void handleTalk() {
         replyEpoch++;
         state = SPEAKING;
       }
-      if (kind == 'E') { http.end(); if (speakerOn) { speakerSilence(); digitalWrite(PA, LOW); } state = SHOW_ERROR; return; }
+      if (kind == 'E') { talkClient.stop(); if (speakerOn) { speakerSilence(); digitalWrite(PA, LOW); } state = SHOW_ERROR; return; }
     } else if (kind == 'A') {
       if (setQuiet) continue;
       if (!speakerOn) { digitalWrite(PA, HIGH); delay(10); speakerOn = true; }
@@ -388,7 +479,7 @@ void handleTalk() {
     }
   }
   if (speakerOn) { speakerSilence(); digitalWrite(PA, LOW); }
-  http.end();
+  talkClient.stop();
   Serial.printf("Talk done in %u ms (%s)\n", (unsigned)(millis() - tStart), finished ? "complete" : stopPlayback ? "stopped" : "cut off");
   if (!gotAnswer && !stopPlayback) { showError(finished ? "No answer came back." : "The connection dropped."); return; }
 
