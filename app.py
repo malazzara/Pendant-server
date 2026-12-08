@@ -83,7 +83,17 @@ def transcribe(wav_path: pathlib.Path) -> str:
             from faster_whisper import WhisperModel
 
             _whisper = WhisperModel(WHISPER_MODEL, device="cpu", compute_type="int8")
-        segments, _ = _whisper.transcribe(str(wav_path), beam_size=1, vad_filter=True)
+        # Decode with ffmpeg ourselves (16 kHz mono float), so Whisper never needs PyAV.
+        import numpy as np
+
+        pcm = subprocess.run(
+            ["ffmpeg", "-loglevel", "error", "-i", str(wav_path), "-f", "s16le", "-ac", "1", "-ar", "16000", "-"],
+            capture_output=True, check=True, timeout=60,
+        ).stdout
+        audio = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+        if audio.size == 0:
+            return ""
+        segments, _ = _whisper.transcribe(audio, beam_size=1, vad_filter=True)
         return " ".join(s.text.strip() for s in segments).strip()
 
 
