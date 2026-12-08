@@ -20,7 +20,13 @@ fi
 # Our library folder: Waveshare's libraries, with LVGL allowed to use the big PSRAM.
 mkdir -p "$LIBS"
 rsync -a --delete --exclude ArduinoJson "$WS_LIBS/" "$LIBS/"
-sed -i '' -e 's/^#define LV_MEM_CUSTOM 0/#define LV_MEM_CUSTOM 1/' -e 's/^    #define LV_THEME_DEFAULT_DARK 0/    #define LV_THEME_DEFAULT_DARK 1/' "$LIBS/lv_conf.h"
+# LVGL keeps its objects in the 8 MB PSRAM, leaving fast internal memory for Wi-Fi and TLS.
+sed -i '' -e 's/^#define LV_MEM_CUSTOM 0/#define LV_MEM_CUSTOM 1/' \
+  -e 's/^    #define LV_THEME_DEFAULT_DARK 0/    #define LV_THEME_DEFAULT_DARK 1/' \
+  -e 's|#define LV_MEM_CUSTOM_INCLUDE <stdlib.h>|#define LV_MEM_CUSTOM_INCLUDE <esp32-hal-psram.h>|' \
+  -e 's/#define LV_MEM_CUSTOM_ALLOC   malloc/#define LV_MEM_CUSTOM_ALLOC   ps_malloc/' \
+  -e 's/#define LV_MEM_CUSTOM_REALLOC realloc/#define LV_MEM_CUSTOM_REALLOC ps_realloc/' "$LIBS/lv_conf.h"
+grep -q "LV_MEM_CUSTOM_ALLOC   ps_malloc" "$LIBS/lv_conf.h" || { echo "Couldn't set LVGL to use PSRAM"; exit 1; }
 if [[ ! -d "$LIBS/ArduinoJson" ]]; then
   echo "Installing ArduinoJson..."
   arduino-cli lib install ArduinoJson >/dev/null

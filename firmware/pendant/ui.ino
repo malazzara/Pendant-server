@@ -763,7 +763,7 @@ void uiInit() {
   panel->setBrightness(setBrightness * 255 / 100);
 
   lv_init();
-  const uint32_t lines = 48;
+  const uint32_t lines = 32;   // two small buffers in fast memory; everything else lives in PSRAM
   lv_color_t *b1 = (lv_color_t *)heap_caps_malloc(LCD_WIDTH * lines * sizeof(lv_color_t), MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
   lv_color_t *b2 = (lv_color_t *)heap_caps_malloc(LCD_WIDTH * lines * sizeof(lv_color_t), MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
   lv_disp_draw_buf_init(&drawBuf, b1, b2, LCD_WIDTH * lines);

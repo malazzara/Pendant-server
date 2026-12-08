@@ -322,7 +322,17 @@ bool writeChunk(const uint8_t *d, size_t n) {   // one piece of a chunked HTTP b
   return writeAll((const uint8_t *)head, hl) && (n == 0 || writeAll(d, n)) && writeAll((const uint8_t *)"\r\n", 2);
 }
 
-void uploaderTask(void *) {
+TaskHandle_t uploaderHandle;
+
+void uploadOnce();
+void uploaderTask(void *) {   // created once at startup; woken for each question
+  for (;;) {
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    uploadOnce();
+  }
+}
+
+void uploadOnce() {
   static int16_t mono[2048];
   uint32_t t0 = millis();
   talkClient.setCACert(LE_ROOT_CAS);
@@ -357,7 +367,6 @@ void uploaderTask(void *) {
   }
   if (!ok && !uploadError[0]) snprintf(uploadError, sizeof(uploadError), "send failed after %u frames", (unsigned)sent);
   uploadResult = ok ? 1 : -1;
-  vTaskDelete(NULL);
 }
 
 bool readLine(String &out, uint32_t timeoutMs) {
@@ -378,7 +387,10 @@ bool readLine(String &out, uint32_t timeoutMs) {
 void handleTalk() {
   static int16_t chunk[1024];   // 512 stereo frames = 32 ms
   recFrames = 0; recDone = false; uploadAbort = false; uploadResult = 0;
-  xTaskCreatePinnedToCore(uploaderTask, "upload", 12288, nullptr, 4, nullptr, 0);
+  Serial.printf("Free internal memory %u KB (largest block %u KB)\n",
+                (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024),
+                (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) / 1024));
+  xTaskNotifyGive(uploaderHandle);
 
   for (int i = 0; i < 3; i++) i2s.readBytes((char *)chunk, sizeof(chunk));  // drop stale audio and the touch click
   size_t frames = 0;
@@ -774,6 +786,7 @@ void setup() {
 
   xTaskCreatePinnedToCore(audioTask, "audio", 16384, nullptr, 5, &audioTaskHandle, 0);
   xTaskCreatePinnedToCore(wifiTask, "wifi", 8192, nullptr, 2, nullptr, 0);
+  xTaskCreatePinnedToCore(uploaderTask, "upload", 12288, nullptr, 4, &uploaderHandle, 0);
   Serial.println("Pendant ready");
 }
 
