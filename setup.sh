@@ -41,9 +41,10 @@ npm install -g @anthropic-ai/claude-code >/dev/null
 echo "==> Creating service user and folders"
 id pendant &>/dev/null || useradd --system --home-dir "$DATA_DIR" --create-home --shell /bin/bash pendant
 mkdir -p "$APP_DIR" "$DATA_DIR/voices" "$DATA_DIR/workspace/notes" /etc/pendant
-cp "$SRC_DIR/app.py" "$APP_DIR/app.py"
+cp "$SRC_DIR/app.py" "$SRC_DIR/talk.py" "$SRC_DIR/workspace-tools/weather.py" "$APP_DIR/"
 cp "$SRC_DIR/workspace-CLAUDE.md" "$DATA_DIR/workspace/CLAUDE.md"
 install -m 755 "$SRC_DIR/pendant-login.sh" /usr/local/bin/pendant-login
+install -m 755 "$SRC_DIR/pendant-apikey.sh" /usr/local/bin/pendant-apikey
 mkdir -p "$DATA_DIR/workspace/tools"
 cp "$SRC_DIR/workspace-tools/"*.py "$DATA_DIR/workspace/tools/"
 chown -R pendant:pendant "$DATA_DIR"
@@ -51,7 +52,7 @@ chown -R pendant:pendant "$DATA_DIR"
 echo "==> Installing Python packages (takes a few minutes)"
 [[ -d "$APP_DIR/venv" ]] || python3 -m venv "$APP_DIR/venv"
 "$APP_DIR/venv/bin/pip" install -q --upgrade pip
-"$APP_DIR/venv/bin/pip" install -q fastapi "uvicorn[standard]" faster-whisper piper-tts
+"$APP_DIR/venv/bin/pip" install -q fastapi "uvicorn[standard]" faster-whisper piper-tts anthropic numpy
 
 echo "==> Downloading the voice and speech-recognition models"
 sudo -u pendant "$APP_DIR/venv/bin/python" -m piper_tts.download_voices --download-dir "$DATA_DIR/voices" "$VOICE"
@@ -97,7 +98,9 @@ systemctl restart pendant
 echo "==> Setting up HTTPS for $DOMAIN"
 cat > /etc/caddy/Caddyfile <<EOF
 $DOMAIN {
-    reverse_proxy 127.0.0.1:8000
+    reverse_proxy 127.0.0.1:8000 {
+        flush_interval -1
+    }
 }
 EOF
 systemctl restart caddy
@@ -116,7 +119,7 @@ cat <<EOF
  Device token:    $TOKEN
    (save both; the pendant needs them)
 
- LAST STEP: connect your Claude plan. Run:
-     sudo pendant-login
+ Claude API key (fast voice answers):  sudo pendant-apikey
+ Claude plan (optional, for slow deep-work requests):  sudo pendant-login
 ============================================================
 EOF

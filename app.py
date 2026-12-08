@@ -10,6 +10,7 @@ Endpoints (all but /health need header  Authorization: Bearer <PENDANT_TOKEN>):
   POST /v1/reset               -> start a fresh conversation
   GET  /v1/history?limit=N     -> {"items": [{"q", "a", "t"}]} newest first (t = unix time)
   GET  /v1/notes               -> {"items": [{"text", "meta"}]} what Claude saved in notes/
+  POST /v1/talk                body = WAV -> streamed frames (fast path, Claude API; see talk.py)
 """
 
 import json
@@ -24,7 +25,7 @@ import uuid
 
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 
 TOKEN = os.environ.get("PENDANT_TOKEN", "")
 DATA = pathlib.Path(os.environ.get("PENDANT_DATA", "/var/lib/pendant"))
@@ -232,6 +233,21 @@ def read_notes(limit: int = 40) -> list:
     return items
 
 
+# ---------- fast path: Claude API ----------
+_talker = None
+
+
+def get_talker():
+    global _talker
+    if _talker is None:
+        if not os.environ.get("ANTHROPIC_API_KEY"):
+            raise HTTPException(status_code=503, detail="No Claude API key on the server. Run: pendant-apikey")
+        from talk import Talker
+
+        _talker = Talker(WORKSPACE / "notes", PIPER_VOICE, transcribe, log_exchange)
+    return _talker
+
+
 # ---------- routes ----------
 @app.get("/health")
 def health():
@@ -303,6 +319,8 @@ def audio(name: str, authorization: str | None = Header(default=None)):
 def reset(authorization: str | None = Header(default=None)):
     check_auth(authorization)
     save_state({})
+    if _talker:
+        _talker.reset()
     return {"ok": True}
 
 
@@ -316,3 +334,18 @@ def history(limit: int = 30, authorization: str | None = Header(default=None)):
 def notes(authorization: str | None = Header(default=None)):
     check_auth(authorization)
     return {"items": read_notes()}
+
+
+@app.post("/v1/talk")
+async def talk(request: Request, authorization: str | None = Header(default=None)):
+    check_auth(authorization)
+    talker = get_talker()
+    body = await request.body()
+    if not body:
+        raise HTTPException(status_code=400, detail="empty audio")
+    if len(body) > MAX_AUDIO_BYTES:
+        raise HTTPException(status_code=413, detail="audio too long")
+    wav_path = AUDIO_DIR / f"in-{uuid.uuid4().hex}.wav"
+    wav_path.write_bytes(body)
+    return StreamingResponse(talker.stream(wav_path), media_type="application/octet-stream",
+                             headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})

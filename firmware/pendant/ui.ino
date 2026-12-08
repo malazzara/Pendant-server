@@ -380,9 +380,10 @@ static void buildThink() {
   loopZoom(thinkOrb, orbZoom(135), orbZoom(162), 700);
   mkCentered(s, "Thinking", &font_inter_24, COL_TEXT, 284, 300);
   thinkSub = mkCentered(s, "", &font_inter_15, COL_DIM, 322, 300);
+  lv_label_set_long_mode(thinkSub, LV_LABEL_LONG_DOT);
+  lv_obj_set_height(thinkSub, 44);
 }
 
-static void scrollExec(void *o, int32_t v) { lv_obj_scroll_to_y((lv_obj_t *)o, v, LV_ANIM_OFF); }
 
 static void buildSpeak() {
   lv_obj_t *s = scr[S_SPEAK] = newScreen();
@@ -724,24 +725,6 @@ static void buildMessage() {
   mkCentered(s, "Tap to dismiss", &font_inter_13, COL_DIMMER, 400, 200);
 }
 
-static void autoScrollAnswer() {
-  lv_anim_del(speakBox, scrollExec);
-  lv_obj_scroll_to_y(speakBox, 0, LV_ANIM_OFF);
-  lv_obj_update_layout(speakBox);
-  int extra = lv_obj_get_scroll_bottom(speakBox);
-  if (extra <= 0) return;
-  String a = lv_label_get_text(speakA);
-  lv_anim_t an;
-  lv_anim_init(&an);
-  lv_anim_set_var(&an, speakBox);
-  lv_anim_set_exec_cb(&an, scrollExec);
-  lv_anim_set_values(&an, 0, extra);
-  lv_anim_set_delay(&an, 2500);
-  lv_anim_set_time(&an, max(2000, (int)a.length() * 55));
-  lv_anim_set_path_cb(&an, lv_anim_path_linear);
-  lv_anim_start(&an);
-}
-
 static void enterScreen(Scr s) {
   switch (s) {
     case S_QUICK:
@@ -758,7 +741,7 @@ static void enterScreen(Scr s) {
       lv_label_set_text(speakQ, questionText.c_str());
       lv_label_set_text(speakA, answerText.c_str());
       xSemaphoreGive(dataLock);
-      autoScrollAnswer();
+      lv_obj_scroll_to_y(speakBox, 0, LV_ANIM_OFF);
       break;
     }
     case S_MESSAGE: {
@@ -868,6 +851,27 @@ void uiLoop() {
   }
   if (historyFresh) { historyFresh = false; if (cur == S_HISTORY) refreshHistory(); }
   if (notesFresh) { notesFresh = false; if (cur == S_NOTES) refreshNotes(); }
+
+  // live text: what it heard, and the answer as it is spoken
+  static uint32_t seenQ = 0, seenA = 0;
+  if (questionEpoch != seenQ) {
+    seenQ = questionEpoch;
+    xSemaphoreTake(dataLock, portMAX_DELAY);
+    String q = questionText;
+    xSemaphoreGive(dataLock);
+    String quoted = q.length() ? String("\xE2\x80\x9C") + q + "\xE2\x80\x9D" : String("");
+    lv_label_set_text(thinkSub, quoted.c_str());
+    lv_label_set_text(speakQ, q.c_str());
+  }
+  if (replyEpoch != seenA && cur == S_SPEAK) {
+    seenA = replyEpoch;
+    xSemaphoreTake(dataLock, portMAX_DELAY);
+    lv_label_set_text(speakA, answerText.c_str());
+    xSemaphoreGive(dataLock);
+    lv_obj_update_layout(speakBox);
+    int below = lv_obj_get_scroll_bottom(speakBox);
+    if (below > 0) lv_obj_scroll_to_y(speakBox, lv_obj_get_scroll_y(speakBox) + below, LV_ANIM_ON);
+  }
 
   // the listening orb follows your voice
   if (cur == S_LISTEN) {

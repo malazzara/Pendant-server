@@ -66,7 +66,8 @@ volatile State state = BOOTING;
 volatile bool talkHeld = false;
 volatile bool stopPlayback = false;
 volatile float micLevel = 0;          // 0..1, drives the listening orb
-volatile uint32_t replyEpoch = 0;     // bumps when a new reply arrives
+volatile uint32_t replyEpoch = 0;     // bumps when more of the answer arrives
+volatile uint32_t questionEpoch = 0;  // bumps when the transcript arrives
 SemaphoreHandle_t dataLock;
 String questionText, answerText, errorText;
 
@@ -162,62 +163,77 @@ void beginRequest(HTTPClient &http, WiFiClientSecure &client, const String &path
   http.setConnectTimeout(10000);
 }
 
-bool readExact(NetworkClient *s, uint8_t *buf, size_t n) {
-  size_t got = 0;
-  uint32_t t0 = millis();
-  while (got < n && millis() - t0 < 10000) {
-    int r = s->read(buf + got, n - got);
-    if (r > 0) { got += r; t0 = millis(); } else delay(2);
+// Reads an HTTP response body as it arrives, undoing "chunked" transfer encoding.
+struct BodyReader {
+  NetworkClient *s;
+  bool chunked;
+  int32_t left = 0;
+  bool done = false;
+  BodyReader(NetworkClient *c, bool ch) : s(c), chunked(ch) {}
+
+  bool rawRead(uint8_t *buf, size_t n, uint32_t timeoutMs) {
+    size_t got = 0;
+    uint32_t t0 = millis();
+    while (got < n) {
+      int avail = s->available();
+      if (avail > 0) {
+        int r = s->read(buf + got, min((size_t)avail, n - got));
+        if (r > 0) { got += r; t0 = millis(); continue; }
+      }
+      if (!s->connected() && s->available() <= 0) return false;
+      if (millis() - t0 > timeoutMs || stopPlayback) return false;
+      delay(2);
+    }
+    return true;
   }
-  return got == n;
+
+  bool nextChunk(uint32_t timeoutMs) {   // reads the "<hex size>\r\n" line
+    char line[20];
+    int n = 0;
+    for (int guard = 0; guard < 3; guard++) {
+      n = 0;
+      uint8_t b;
+      while (true) {
+        if (!rawRead(&b, 1, timeoutMs)) return false;
+        if (b == '\n') break;
+        if (b != '\r' && n < 19) line[n++] = (char)b;
+      }
+      if (n > 0) break;   // skip the blank line that ends the previous chunk
+    }
+    line[n] = 0;
+    left = strtol(line, nullptr, 16);
+    if (left <= 0) { done = true; return false; }
+    return true;
+  }
+
+  bool read(uint8_t *buf, size_t n, uint32_t timeoutMs) {
+    if (!chunked) return rawRead(buf, n, timeoutMs);
+    size_t got = 0;
+    while (got < n) {
+      if (left == 0 && (done || !nextChunk(timeoutMs))) return false;
+      size_t take = min((size_t)left, n - got);
+      if (!rawRead(buf + got, take, timeoutMs)) return false;
+      got += take;
+      left -= take;
+    }
+    return true;
+  }
+};
+
+void playPcm(const uint8_t *pcm, size_t bytes) {   // 16 kHz mono -> both speaker channels
+  static int16_t stereo[1024];
+  const int16_t *mono = (const int16_t *)pcm;
+  size_t samples = bytes / 2;
+  for (size_t i = 0; i < samples; i += 512) {
+    size_t n = min((size_t)512, samples - i);
+    for (size_t j = 0; j < n; j++) { stereo[2 * j] = mono[i + j]; stereo[2 * j + 1] = mono[i + j]; }
+    i2s.write((uint8_t *)stereo, n * 4);
+  }
 }
 
-// Streams a mono 16-bit WAV from the server to the speaker.
-bool playFromServer(const String &path) {
-  WiFiClientSecure client;
-  HTTPClient http;
-  beginRequest(http, client, path);
-  http.setTimeout(20000);
-  int code = http.GET();
-  if (code != 200) { http.end(); return false; }
-  NetworkClient *s = http.getStreamPtr();
-
-  uint8_t hdr[12];
-  if (!readExact(s, hdr, 12) || memcmp(hdr, "RIFF", 4) || memcmp(hdr + 8, "WAVE", 4)) { http.end(); return false; }
-  uint8_t ch[8];
-  while (true) {
-    if (!readExact(s, ch, 8)) { http.end(); return false; }
-    uint32_t len = ch[4] | (ch[5] << 8) | (ch[6] << 16) | ((uint32_t)ch[7] << 24);
-    if (!memcmp(ch, "data", 4)) break;
-    uint8_t skip[64];
-    while (len) { size_t n = min((uint32_t)sizeof(skip), len); if (!readExact(s, skip, n)) { http.end(); return false; } len -= n; }
-  }
-
-  static int16_t mono[512];
-  static int16_t stereo[1024];
-  digitalWrite(PA, HIGH);
-  delay(20);
-  uint32_t idle = millis();
-  while (!stopPlayback && (http.connected() || s->available())) {
-    int avail = s->available();
-    if (avail < 2) {
-      if (millis() - idle > 8000) break;
-      delay(2);
-      continue;
-    }
-    idle = millis();
-    int want = min(avail & ~1, (int)sizeof(mono));
-    int r = s->read((uint8_t *)mono, want);
-    if (r <= 0) continue;
-    int samples = r / 2;
-    for (int i = 0; i < samples; i++) { stereo[2 * i] = mono[i]; stereo[2 * i + 1] = mono[i]; }
-    i2s.write((uint8_t *)stereo, samples * 4);
-  }
-  memset(stereo, 0, sizeof(stereo));   // flush with silence so the last sound doesn't repeat
-  for (int i = 0; i < 8; i++) i2s.write((uint8_t *)stereo, sizeof(stereo));
-  digitalWrite(PA, LOW);
-  http.end();
-  return true;
+void speakerSilence() {
+  static int16_t zeros[1024] = { 0 };
+  for (int i = 0; i < 8; i++) i2s.write((uint8_t *)zeros, sizeof(zeros));
 }
 
 void showError(const String &why) {
@@ -306,44 +322,82 @@ void handleTalk() {
   xSemaphoreTake(dataLock, portMAX_DELAY);
   questionText = ""; answerText = ""; errorText = "";
   xSemaphoreGive(dataLock);
+  questionEpoch++;
   state = THINKING;
   if (!waitForWifi()) { showError("No Wi-Fi. Swipe down to check Wi-Fi."); return; }
 
   WiFiClientSecure client;
   HTTPClient http;
-  beginRequest(http, client, "/v1/voice");
+  beginRequest(http, client, "/v1/talk");
   http.addHeader("Content-Type", "audio/wav");
-  http.setTimeout(65000);
+  http.setTimeout(30000);
+  const char *wantHeaders[] = { "Transfer-Encoding" };
+  http.collectHeaders(wantHeaders, 1);
   int code = http.POST(wavBuf, 44 + frames * 2);
-  String body = code > 0 ? http.getString() : "";
-  http.end();
-  Serial.printf("Server: %d %s\n", code, body.substring(0, 200).c_str());
-
   if (code != 200) {
+    String body = code > 0 ? http.getString() : "";
+    http.end();
+    Serial.printf("Server: %d %s\n", code, body.substring(0, 200).c_str());
     serverOk = false;
     if (code == 401) showError("The device token doesn't match the server.");
+    else if (code == 503) showError("The server has no Claude API key yet.");
     else if (code < 0) showError("Can't reach the server.");
     else showError("Server error " + String(code) + ".");
     return;
   }
   serverOk = true;
-  JsonDocument doc;
-  if (deserializeJson(doc, body)) { showError("Got a reply I couldn't read."); return; }
-  String q = (const char *)(doc["transcript"] | "");
-  String a = (const char *)(doc["reply"] | "");
-  String audioUrl = (const char *)(doc["audio_url"] | "");
+  BodyReader rd(http.getStreamPtr(), http.header("Transfer-Encoding").equalsIgnoreCase("chunked"));
+
+  static uint8_t *payload = nullptr;
+  const size_t PAYLOAD_MAX = 65536;
+  if (!payload) payload = (uint8_t *)ps_malloc(PAYLOAD_MAX);
+  bool speakerOn = false, finished = false, gotAnswer = false;
+  String question, answer;
+  stopPlayback = false;
+  uint32_t tStart = millis();
+
+  while (!stopPlayback) {
+    uint8_t h[4];
+    if (!rd.read(h, 4, 60000)) break;
+    uint32_t n = h[1] | (h[2] << 8) | ((uint32_t)h[3] << 16);
+    if (n > PAYLOAD_MAX || (n && !rd.read(payload, n, 30000))) break;
+    char kind = (char)h[0];
+    if (kind == 'T' || kind == 'S' || kind == 'E') {
+      String text;
+      text.concat((const char *)payload, n);
+      xSemaphoreTake(dataLock, portMAX_DELAY);
+      if (kind == 'T') { question = text; questionText = text; }
+      else if (kind == 'S') { if (answer.length()) answer += ' '; answer += text; answerText = answer; }
+      else errorText = text;
+      xSemaphoreGive(dataLock);
+      if (kind == 'T') questionEpoch++;
+      if (kind == 'S') {
+        if (!gotAnswer) Serial.printf("First sentence after %u ms\n", (unsigned)(millis() - tStart));
+        gotAnswer = true;
+        replyEpoch++;
+        state = SPEAKING;
+      }
+      if (kind == 'E') { http.end(); if (speakerOn) { speakerSilence(); digitalWrite(PA, LOW); } state = SHOW_ERROR; return; }
+    } else if (kind == 'A') {
+      if (setQuiet) continue;
+      if (!speakerOn) { digitalWrite(PA, HIGH); delay(10); speakerOn = true; }
+      playPcm(payload, n);
+    } else if (kind == 'D') {
+      finished = true;
+      break;
+    }
+  }
+  if (speakerOn) { speakerSilence(); digitalWrite(PA, LOW); }
+  http.end();
+  Serial.printf("Talk done in %u ms (%s)\n", (unsigned)(millis() - tStart), finished ? "complete" : stopPlayback ? "stopped" : "cut off");
+  if (!gotAnswer && !stopPlayback) { showError(finished ? "No answer came back." : "The connection dropped."); return; }
 
   xSemaphoreTake(dataLock, portMAX_DELAY);
-  questionText = q; answerText = a;
-  historyItems.insert(historyItems.begin(), HistoryItem{ q, a, time(nullptr) });
+  historyItems.insert(historyItems.begin(), HistoryItem{ question, answer, time(nullptr) });
   if (historyItems.size() > 30) historyItems.pop_back();
   xSemaphoreGive(dataLock);
-  replyEpoch++;
-  stopPlayback = false;
-  state = SPEAKING;
-  if (audioUrl.length() && !setQuiet) playFromServer(audioUrl);
   // keep the answer up a little after the audio ends (longer in quiet mode)
-  int holdTenths = setQuiet ? 120 : 50;
+  int holdTenths = setQuiet ? 120 : 40;
   for (int i = 0; i < holdTenths && !stopPlayback && !talkHeld; i++) delay(100);
   if (state == SPEAKING) state = IDLE;
 }
