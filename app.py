@@ -39,9 +39,13 @@ TTS_SAMPLE_RATE = int(os.environ.get("TTS_SAMPLE_RATE", "16000"))
 SESSION_IDLE_SEC = int(os.environ.get("SESSION_IDLE_MIN", "30")) * 60
 CLAUDE_TIMEOUT = int(os.environ.get("CLAUDE_TIMEOUT_SEC", "180"))
 CLAUDE_BIN = os.environ.get("CLAUDE_BIN", "claude")
-CLAUDE_MODEL = os.environ.get("CLAUDE_MODEL", "")
+CLAUDE_MODEL = os.environ.get("CLAUDE_MODEL", "sonnet")  # sonnet: good and quick; haiku: fastest
+OWNER_LOCATION = os.environ.get("OWNER_LOCATION", "Jacksonville, North Carolina")
+OWNER_LATLON = os.environ.get("OWNER_LATLON", "34.7541,-77.4302")
+OWNER_TZ = os.environ.get("OWNER_TZ", "America/New_York")
 ALLOWED_TOOLS = os.environ.get(
-    "CLAUDE_ALLOWED_TOOLS", "WebSearch,WebFetch,Read,Write,Edit,Glob,Grep"
+    "CLAUDE_ALLOWED_TOOLS",
+    "WebSearch,WebFetch,Read,Write,Edit,Glob,Grep,Bash(python3 tools/weather.py:*),Bash(python3 tools/weather.py)",
 )
 MAX_AUDIO_BYTES = 10 * 1024 * 1024  # about 5 minutes of 16 kHz audio
 FAKE_MODE = os.environ.get("PENDANT_FAKE_SPEECH") == "1"  # tests only
@@ -139,13 +143,28 @@ def save_state(state: dict) -> None:
     STATE_FILE.write_text(json.dumps(state))
 
 
+def context_note() -> str:
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    now = datetime.now(ZoneInfo(OWNER_TZ))
+    return (
+        f"Right now it is {now.strftime('%A, %B %-d, %Y, %-I:%M %p')} ({OWNER_TZ}). "
+        f"The owner is in {OWNER_LOCATION}; assume that location unless they name another.\n"
+        "For weather, run `python3 tools/weather.py` first: it prints the official National Weather "
+        f"Service forecast for the owner's location ({OWNER_LATLON}). For another US place, run "
+        "`python3 tools/weather.py <lat>,<lon>`. Don't web-search the weather unless that fails.\n"
+        "Be quick: use the fewest tool calls that answer the question."
+    )
+
+
 def ask_claude(text: str) -> str:
     with _claude_lock:
         state = load_state()
         args = [
             CLAUDE_BIN, "-p", text,
             "--output-format", "json",
-            "--append-system-prompt", VOICE_STYLE,
+            "--append-system-prompt", VOICE_STYLE + "\n\n" + context_note(),
             "--allowedTools", ALLOWED_TOOLS,
         ]
         if CLAUDE_MODEL:
@@ -230,17 +249,22 @@ async def voice(request: Request, authorization: str | None = Header(default=Non
 
     wav_path = AUDIO_DIR / f"in-{uuid.uuid4().hex}.wav"
     wav_path.write_bytes(body)
+    t0 = time.time()
     try:
         transcript = await run_in_threadpool(transcribe, wav_path)
     finally:
         wav_path.unlink(missing_ok=True)
 
+    t1 = time.time()
     if not transcript:
         reply = "Sorry, I didn't catch that."
     else:
         reply = await run_in_threadpool(ask_claude, transcript)
         log_exchange(transcript, reply)
+    t2 = time.time()
     audio_id = await run_in_threadpool(speak, reply)
+    t3 = time.time()
+    print(f"voice timing: transcribe {t1 - t0:.1f}s, claude {t2 - t1:.1f}s, speech {t3 - t2:.1f}s", flush=True)
     await run_in_threadpool(cleanup_audio)
     return {"transcript": transcript, "reply": reply, "audio_url": f"/v1/audio/{audio_id}.wav"}
 
