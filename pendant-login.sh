@@ -20,7 +20,8 @@ fi
 
 read -rp "Paste the token here, then press Enter: " TOKEN
 # Forgive common copy mistakes: spaces, line breaks, brackets, a missing "sk-ant-" start.
-TOKEN=$(printf '%s' "$TOKEN" | tr -d '[:space:][]')
+# Terminals wrap pastes in invisible markers (ESC[200~ ... ESC[201~); keep only token characters.
+TOKEN=$(printf '%s' "$TOKEN" | sed $'s/\x1b\\[20[01]~//g' | tr -cd 'A-Za-z0-9_-')
 [[ "$TOKEN" == oat01-* ]] && TOKEN="sk-ant-$TOKEN"
 [[ "$TOKEN" == ant-oat01-* ]] && TOKEN="sk-$TOKEN"
 
