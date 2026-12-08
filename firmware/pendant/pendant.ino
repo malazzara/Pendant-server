@@ -1,12 +1,18 @@
 // Pendant firmware for the Waveshare ESP32-S3-Touch-AMOLED-1.75C.
 // Hold the screen (or the BOOT button) to talk; let go to send. Tap while it's
 // speaking to stop. Talks to the pendant server over HTTPS.
+// Press the PWR button to open Wi-Fi setup: the pendant becomes a hotspot
+// called "Pendant-Setup"; join it from a phone and pick a network.
 
 #include <Arduino.h>
 #include <Wire.h>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
+#include <WiFiMulti.h>
+#include <WebServer.h>
+#include <DNSServer.h>
+#include <Preferences.h>
 #include <vector>
 #include "pin_config.h"   // must come before XPowersLib (defines the PMU chip)
 #include "ESP_I2S.h"
@@ -42,7 +48,7 @@ I2SClass i2s;
 bool pmuOk = false;
 
 // ---------------- shared state ----------------
-enum State { BOOTING, NO_WIFI, IDLE, LISTENING, THINKING, SPEAKING, SHOW_ERROR };
+enum State { BOOTING, NO_WIFI, IDLE, LISTENING, THINKING, SPEAKING, SHOW_ERROR, WIFI_SETUP };
 volatile State state = BOOTING;
 volatile bool talkHeld = false;     // set by UI loop, read by audio task
 volatile bool stopPlayback = false;
@@ -186,11 +192,201 @@ std::vector<String> wrapText(const String &text, int maxChars) {
 }
 
 // ---------------- networking ----------------
-bool ensureWifi() {
-  if (WiFi.status() == WL_CONNECTED) return true;
-  WiFi.reconnect();
+bool ensureWifi() {  // the Wi-Fi task reconnects in the background; just wait briefly
   for (int i = 0; i < 40 && WiFi.status() != WL_CONNECTED; i++) delay(250);
   return WiFi.status() == WL_CONNECTED;
+}
+
+// ---------------- Wi-Fi networks + setup hotspot ----------------
+#define MAX_SAVED_NETS 6
+#define SETUP_AP_NAME "Pendant-Setup"
+Preferences prefs;
+WiFiMulti wifiMulti;
+WebServer web(80);
+DNSServer dns;
+volatile bool portalActive = false;
+volatile bool portalToggleRequest = false;
+String scanOptions;   // <option> list built when the hotspot opens
+
+int savedCount() { return prefs.getInt("n", 0); }
+String savedSsid(int i) { return prefs.getString(("s" + String(i)).c_str(), ""); }
+String savedPass(int i) { return prefs.getString(("p" + String(i)).c_str(), ""); }
+
+void loadNetworks() {
+  wifiMulti.APlistClean();
+  if (strcmp(WIFI_SSID, "your-wifi-name") != 0 && strlen(WIFI_SSID)) wifiMulti.addAP(WIFI_SSID, WIFI_PASS);
+  for (int i = 0; i < savedCount(); i++) {
+    String ss = savedSsid(i), pw = savedPass(i);
+    if (ss.length()) wifiMulti.addAP(ss.c_str(), pw.length() ? pw.c_str() : nullptr);
+  }
+}
+
+bool anyNetworkKnown() {
+  return savedCount() > 0 || (strcmp(WIFI_SSID, "your-wifi-name") != 0 && strlen(WIFI_SSID));
+}
+
+void saveNetwork(const String &ssid, const String &pass) {
+  int n = savedCount();
+  int slot = -1;
+  for (int i = 0; i < n; i++) if (savedSsid(i) == ssid) slot = i;
+  if (slot < 0) {
+    if (n >= MAX_SAVED_NETS) {  // full: drop the oldest
+      for (int i = 1; i < n; i++) {
+        prefs.putString(("s" + String(i - 1)).c_str(), savedSsid(i));
+        prefs.putString(("p" + String(i - 1)).c_str(), savedPass(i));
+      }
+      slot = n - 1;
+    } else {
+      slot = n;
+      prefs.putInt("n", n + 1);
+    }
+  }
+  prefs.putString(("s" + String(slot)).c_str(), ssid);
+  prefs.putString(("p" + String(slot)).c_str(), pass);
+}
+
+void forgetNetwork(int idx) {
+  int n = savedCount();
+  if (idx < 0 || idx >= n) return;
+  for (int i = idx + 1; i < n; i++) {
+    prefs.putString(("s" + String(i - 1)).c_str(), savedSsid(i));
+    prefs.putString(("p" + String(i - 1)).c_str(), savedPass(i));
+  }
+  prefs.remove(("s" + String(n - 1)).c_str());
+  prefs.remove(("p" + String(n - 1)).c_str());
+  prefs.putInt("n", n - 1);
+}
+
+String htmlEscape(const String &in) {
+  String o;
+  for (size_t i = 0; i < in.length(); i++) {
+    char c = in[i];
+    if (c == '<') o += "&lt;"; else if (c == '>') o += "&gt;"; else if (c == '&') o += "&amp;";
+    else if (c == '"') o += "&quot;"; else o += c;
+  }
+  return o;
+}
+
+const char PAGE_HEAD[] PROGMEM = R"HTML(<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Pendant Wi-Fi</title><style>
+body{font-family:-apple-system,system-ui,sans-serif;background:#111;color:#eee;margin:0;padding:24px;max-width:480px}
+h1{font-size:22px;font-weight:600}h2{font-size:16px;margin-top:28px;color:#aaa;font-weight:500}
+select,input,button{width:100%;box-sizing:border-box;font-size:17px;padding:12px;margin:6px 0;border-radius:10px;border:1px solid #444;background:#1d1d1f;color:#eee}
+button{background:#2f7de1;border:0;font-weight:600}.row{display:flex;justify-content:space-between;align-items:center;padding:10px 0;border-bottom:1px solid #333}
+.row a{color:#f66;text-decoration:none}.note{color:#999;font-size:14px}</style></head><body>)HTML";
+
+void handleRoot() {
+  String h = FPSTR(PAGE_HEAD);
+  h += "<h1>Pendant Wi-Fi</h1><form method='POST' action='/save'>";
+  h += "<select name='ssid'>" + scanOptions + "<option value=''>Other (type it below)</option></select>";
+  h += "<input name='other' placeholder='Network name (only if not listed)' autocapitalize='none' autocorrect='off'>";
+  h += "<input name='pass' type='password' placeholder='Password (leave blank if none)'>";
+  h += "<button type='submit'>Save and connect</button></form>";
+  h += "<h2>Saved networks</h2>";
+  int n = savedCount();
+  if (n == 0) h += "<p class='note'>None yet.</p>";
+  for (int i = 0; i < n; i++)
+    h += "<div class='row'><span>" + htmlEscape(savedSsid(i)) + "</span><a href='/forget?i=" + String(i) + "'>Forget</a></div>";
+  h += "<p class='note'>The pendant connects to whichever saved network is in range.</p></body></html>";
+  web.send(200, "text/html", h);
+}
+
+void handleSave() {
+  String ssid = web.arg("ssid");
+  if (!ssid.length()) ssid = web.arg("other");
+  ssid.trim();
+  if (!ssid.length()) { web.sendHeader("Location", "/"); web.send(302); return; }
+  saveNetwork(ssid, web.arg("pass"));
+  String h = FPSTR(PAGE_HEAD);
+  h += "<h1>Saved</h1><p>The pendant is connecting to <b>" + htmlEscape(ssid) + "</b>. You can close this page and rejoin your usual Wi-Fi.</p></body></html>";
+  web.send(200, "text/html", h);
+  delay(1500);
+  portalToggleRequest = true;  // close the hotspot and connect
+}
+
+void handleForget() {
+  forgetNetwork(web.arg("i").toInt());
+  web.sendHeader("Location", "/");
+  web.send(302);
+}
+
+void handleCaptive() {  // phones probe random URLs; send them to the setup page
+  web.sendHeader("Location", "http://192.168.4.1/");
+  web.send(302);
+}
+
+void startPortal() {
+  Serial.println("Opening Wi-Fi setup hotspot");
+  state = WIFI_SETUP;
+  WiFi.disconnect();
+  WiFi.mode(WIFI_AP_STA);
+  int found = WiFi.scanNetworks();
+  scanOptions = "";
+  std::vector<String> seen;
+  for (int i = 0; i < found; i++) {
+    String ss = WiFi.SSID(i);
+    if (!ss.length()) continue;
+    bool dup = false;
+    for (auto &x : seen) if (x == ss) dup = true;
+    if (dup) continue;
+    seen.push_back(ss);
+    scanOptions += "<option value=\"" + htmlEscape(ss) + "\">" + htmlEscape(ss) + (WiFi.encryptionType(i) == WIFI_AUTH_OPEN ? " (open)" : "") + "</option>";
+  }
+  WiFi.scanDelete();
+  WiFi.softAP(SETUP_AP_NAME);
+  delay(200);
+  dns.start(53, "*", WiFi.softAPIP());
+  web.on("/", HTTP_GET, handleRoot);
+  web.on("/save", HTTP_POST, handleSave);
+  web.on("/forget", HTTP_GET, handleForget);
+  web.onNotFound(handleCaptive);
+  web.begin();
+  portalActive = true;
+}
+
+void stopPortal() {
+  web.stop();
+  dns.stop();
+  WiFi.softAPdisconnect(true);
+  WiFi.mode(WIFI_STA);
+  portalActive = false;
+  loadNetworks();
+  state = NO_WIFI;
+  Serial.println("Wi-Fi setup closed");
+}
+
+// Keeps the pendant connected, and runs the setup hotspot when asked.
+void wifiTask(void *) {
+  int failedRounds = 0;
+  for (;;) {
+    if (portalToggleRequest) {
+      portalToggleRequest = false;
+      if (portalActive) stopPortal();
+      else if (state == IDLE || state == NO_WIFI || state == SHOW_ERROR) startPortal();
+      failedRounds = 0;
+    }
+    if (portalActive) {
+      dns.processNextRequest();
+      web.handleClient();
+      delay(5);
+      continue;
+    }
+    if (WiFi.status() != WL_CONNECTED) {
+      if (state == IDLE) state = NO_WIFI;
+      if (!anyNetworkKnown()) { startPortal(); continue; }
+      if (wifiMulti.run(10000) == WL_CONNECTED) {
+        Serial.printf("Wi-Fi connected to %s (%s)\n", WiFi.SSID().c_str(), WiFi.localIP().toString().c_str());
+        failedRounds = 0;
+        if (state == NO_WIFI) state = IDLE;
+      } else if (++failedRounds >= 3 && state == NO_WIFI) {
+        startPortal();  // nothing known is in range: offer setup
+        failedRounds = 0;
+      }
+    } else if (state == NO_WIFI) {
+      state = IDLE;
+    }
+    delay(500);
+  }
 }
 
 bool readExact(NetworkClient *s, uint8_t *buf, size_t n) {
@@ -382,6 +578,7 @@ void drawFrame() {
     case THINKING:  color = C_THINK;  label = "Thinking";        r = 64 + 10 * sinf(t * 5); break;
     case SPEAKING:  color = C_SPEAK;  label = "";                r = 70 + 6 * sinf(t * 8); break;
     case SHOW_ERROR: color = C_LISTEN; label = "";               break;
+    case WIFI_SETUP: color = C_SPEAK;  label = "Wi-Fi setup";     r = 50; break;
   }
   gfx->fillCircle(CX, ORB_Y, r + 14, RGB565(20, 20, 24));
   gfx->fillCircle(CX, ORB_Y, r, color);
@@ -392,7 +589,14 @@ void drawFrame() {
   String reply = replyText, err = errorText, heard = transcriptText;
   xSemaphoreGive(textLock);
 
-  if (state == SHOW_ERROR) {
+  if (state == WIFI_SETUP) {
+    centerText("On your phone, join", 324, C_TEXT, 2);
+    centerText("Wi-Fi: " SETUP_AP_NAME, 348, C_SPEAK, 2);
+    centerText("A setup page opens", 372, C_TEXT, 2);
+    centerText("Press PWR to cancel", 410, C_DIM, 2);
+  } else if (state == NO_WIFI) {
+    centerText("Press PWR for Wi-Fi setup", 330, C_DIM, 2);
+  } else if (state == SHOW_ERROR) {
     centerText("Problem", 278, C_LISTEN, 3);
     std::vector<String> lines = wrapText(toAscii(err), CHARS_PER_LINE);
     for (size_t i = 0; i < lines.size() && i < 3; i++) centerText(lines[i], 318 + i * LINE_H, C_TEXT, 2);
@@ -444,12 +648,20 @@ void setup() {
 
   if (!initAudio()) { setTexts("", "", "Audio chip failed to start"); state = SHOW_ERROR; }
 
+  if (pmuOk) {  // PWR button short press -> Wi-Fi setup
+    pmu.disableIRQ(XPOWERS_AXP2101_ALL_IRQ);
+    pmu.clearIrqStatus();
+    pmu.enableIRQ(XPOWERS_AXP2101_PKEY_SHORT_IRQ);
+  }
+
+  prefs.begin("pendant", false);
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);
-  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  loadNetworks();
   if (state != SHOW_ERROR) state = NO_WIFI;
 
   xTaskCreatePinnedToCore(audioTask, "audio", 16384, nullptr, 5, &audioTaskHandle, 0);
+  xTaskCreatePinnedToCore(wifiTask, "wifi", 8192, nullptr, 2, nullptr, 0);
   Serial.println("Pendant ready");
 }
 
@@ -457,9 +669,12 @@ void loop() {
   bool pressed = screenTouched() || digitalRead(BOOT_BTN_PIN) == LOW;
   static bool wasPressed = false;
 
-  if (state == NO_WIFI && WiFi.status() == WL_CONNECTED) {
-    Serial.printf("Wi-Fi connected: %s\n", WiFi.localIP().toString().c_str());
-    state = IDLE;
+  static uint32_t lastPmuPoll = 0;
+  if (pmuOk && millis() - lastPmuPoll > 200) {
+    lastPmuPoll = millis();
+    pmu.getIrqStatus();
+    if (pmu.isPekeyShortPressIrq()) portalToggleRequest = true;
+    pmu.clearIrqStatus();
   }
 
   if (pressed && !wasPressed) {
