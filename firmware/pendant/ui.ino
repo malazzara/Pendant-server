@@ -53,7 +53,7 @@ static lv_obj_t *setWifiVal, *setSleepVal, *setServerVal, *setAboutVal;
 static lv_obj_t *wifiList;
 static lv_obj_t *histList, *detailWhen, *detailQ, *detailA, *detailBox;
 static lv_obj_t *notesList;
-static lv_obj_t *chargeTime, *chargeArc, *chargePct;
+static lv_obj_t *chargeTime, *chargeArc, *chargePct, *chargeState;
 static lv_obj_t *msgText;
 
 // touch / gesture tracking
@@ -65,7 +65,8 @@ static uint32_t pressT0;
 static int pendingSwipe = 0;     // 1 up, 2 down, 3 left, 4 right
 static bool pendingTap = false;
 static int batteryPct = -1;
-static bool charging = false;
+static bool charging = false;    // battery is actively charging
+static bool pluggedIn = false;   // USB power present (steady for 3 s)
 
 // ---------------- small helpers ----------------
 static lv_obj_t *newScreen() {
@@ -712,7 +713,7 @@ static void buildCharging() {
   lv_obj_set_style_arc_width(chargeArc, 10, LV_PART_INDICATOR);
   lv_obj_set_style_arc_color(chargeArc, lv_color_hex(COL_GREEN), LV_PART_INDICATOR);
   chargePct = mkCentered(s, "", &font_inter_34, COL_TEXT, 248, 140);
-  mkCentered(s, "Charging", &font_inter_15, COL_GREEN, 292, 140);
+  chargeState = mkCentered(s, "Charging", &font_inter_15, COL_GREEN, 292, 140);
 }
 
 static void buildMessage() {
@@ -883,8 +884,16 @@ void uiLoop() {
     lv_label_set_text(homeTime, t);
     lv_label_set_text(homeDate, d);
     lv_label_set_text(chargeTime, t);
-    if (pmuOk) { batteryPct = pmu.getBatteryPercent(); charging = pmu.isCharging(); }
+    if (pmuOk) {
+      batteryPct = pmu.getBatteryPercent();
+      charging = pmu.isCharging();
+      static int vbusCount = 0;   // debounce: only change after 3 matching readings
+      bool vbus = pmu.isVbusIn();
+      if (vbus != pluggedIn) { if (++vbusCount >= 3) { pluggedIn = vbus; vbusCount = 0; } }
+      else vbusCount = 0;
+    }
     String status = batteryPct >= 0 ? String(batteryPct) + "%" + (charging ? " charging" : "") : String("");
+    lv_label_set_text(chargeState, charging ? "Charging" : "Charged");
     String net = WiFi.status() == WL_CONNECTED ? WiFi.SSID() : String("No Wi-Fi");
     lv_label_set_text(homeStatus, (status + "  \xC2\xB7  " + net).c_str());
     lv_label_set_text(quickStatus, (String(t) + "  \xC2\xB7  " + status).c_str());
@@ -893,16 +902,16 @@ void uiLoop() {
       lv_arc_set_value(chargeArc, batteryPct);
       lv_label_set_text(chargePct, (String(batteryPct) + "%").c_str());
     }
-    if (cur == S_CHARGING && !charging) go(S_HOME, LV_SCR_LOAD_ANIM_FADE_ON);
+    if (cur == S_CHARGING && !pluggedIn) go(S_HOME, LV_SCR_LOAD_ANIM_FADE_ON);
   }
 
   // screen sleep (the charging screen stays up while plugged in)
   bool idle = (st == IDLE || st == NO_WIFI) && !portalActive && !pressing;
   if (idle && setSleepSec > 0 && !screenOff && now - lastActivity > (uint32_t)setSleepSec * 1000) {
-    if (charging && cur != S_CHARGING) {
+    if (pluggedIn && cur != S_CHARGING) {
       go(S_CHARGING, LV_SCR_LOAD_ANIM_FADE_ON);
       lastActivity = now;
-    } else if (!charging) {
+    } else if (!pluggedIn) {
       screenOff = true;
       panel->setBrightness(0);
       if (cur != S_HOME) { cur = S_HOME; lv_scr_load(scr[S_HOME]); }

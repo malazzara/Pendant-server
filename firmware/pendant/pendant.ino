@@ -80,7 +80,7 @@ volatile bool serverOk = false;
 // settings (saved in flash)
 int setVolume = SPEAKER_VOLUME;
 int setBrightness = 80;                // percent
-int setSleepSec = 15;                  // 0 = never
+int setSleepSec = 30;                  // 0 = never
 bool setMic = true, setQuiet = false;
 
 TaskHandle_t audioTaskHandle;
@@ -91,7 +91,7 @@ const size_t MAX_FRAMES = (size_t)SAMPLE_RATE * MAX_REC_SEC;
 void loadSettings() {
   setVolume = prefs.getInt("vol", SPEAKER_VOLUME);
   setBrightness = prefs.getInt("bri", 80);
-  setSleepSec = prefs.getInt("sleep", 15);
+  setSleepSec = prefs.getInt("sleep", 30);
   setMic = prefs.getBool("mic", true);
   setQuiet = prefs.getBool("quiet", false);
 }
