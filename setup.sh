@@ -20,6 +20,12 @@ fi
 
 echo "==> Installing system packages"
 export DEBIAN_FRONTEND=noninteractive
+# New servers run automatic updates on first boot; wait for them to finish.
+for i in $(seq 1 120); do
+  if ! fuser /var/lib/dpkg/lock-frontend /var/lib/apt/lists/lock &>/dev/null; then break; fi
+  [[ $i -eq 1 ]] && echo "    Waiting for the server's automatic updates to finish (can take a few minutes)..."
+  sleep 5
+done
 apt-get update -q
 apt-get install -y -q python3-venv python3-pip ffmpeg caddy curl openssl ca-certificates
 
