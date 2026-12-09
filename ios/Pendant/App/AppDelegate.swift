@@ -9,6 +9,9 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
                      didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         UNUserNotificationCenter.current().delegate = self
         NotificationActions.register()
+        // The Bluetooth link to the pendant. Also runs when iOS relaunches the app in the
+        // background because the pendant needs it.
+        if let pairing = model.pairing, !model.isDemo { PendantLink.shared.start(pairing: pairing) }
         if model.pairing != nil {
             // Already allowed earlier: refresh the token silently each launch (it can change).
             Task {

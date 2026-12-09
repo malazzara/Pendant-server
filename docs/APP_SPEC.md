@@ -149,14 +149,14 @@ recording (URLSession upload stream). The response is a stream of frames:
 `E` error message · `D` done. Play `A` frames through AVAudioEngine as they arrive.
 Closing the connection early interrupts the answer (the server stops right away).
 
-## Phase 2: Bluetooth (needs firmware work too)
-- **Wi-Fi setup over BLE**: the pendant advertises a GATT service; the app lists networks
-  the pendant scanned, sends SSID + password. Replaces the PWR-button hotspot.
-- **Away mode bridge**: the pendant sends audio to the phone over BLE (L2CAP channel for
-  throughput, 8-bit mu-law like the server's away mode), the app relays it to `/v1/talk`
-  and streams the reply back. Runs in the background (bluetooth-central mode).
-- Firmware constraint: the ESP32-S3's internal RAM is tight (TLS needs it), so BLE should
-  use NimBLE with small buffers, and be off while a TLS request runs if needed.
+## Bluetooth link (done: see BLUETOOTH.md)
+- When the phone is near, the pendant reaches the server through the app over Bluetooth LE
+  (everything: check-ins, talking, results, updates) and turns its Wi-Fi off to save battery.
+  Away from the phone it uses Wi-Fi again by itself.
+- The app's part (`Link/PendantLink.swift`) runs in the background (bluetooth-central with
+  state restoration). Settings → "Pendant link" shows the state and can turn it off.
+- The pendant card shows "Bluetooth / via phone" when `status.ble` is true.
+- Still to do: Wi-Fi setup over Bluetooth (replacing the PWR-button hotspot).
 
 ## Later
 - A Live Activity for a running hand-off job.

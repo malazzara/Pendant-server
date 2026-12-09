@@ -381,7 +381,7 @@ def get_events(request: Request, authorization: str | None = Header(default=None
     if q.get("fw"):
         _pendant_status.update({"seen": int(time.time()), "fw": q.get("fw"), "battery": int(q.get("bat", -1)),
                                 "charging": q.get("chg") == "1", "away": q.get("away") == "1",
-                                "rssi": int(q.get("rssi", 0))})
+                                "ble": q.get("ble") == "1", "rssi": int(q.get("rssi", 0))})
     inbox = [{"id": i["id"], "title": i["title"], "text": i["text"][:600], "t": i["t"], "kind": i.get("kind", "job")}
              for i in events.unread()]
     return {"now": int(time.time()), "alarms": events.pending_alarms(), "inbox": inbox,

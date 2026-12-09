@@ -7,6 +7,9 @@
 // Away mode: mark your phone's hotspot as "my phone" in setup. The pendant uses saved
 // Wi-Fi when it's around and the phone everywhere else, with 8-bit audio to save data.
 //
+// Bluetooth: when the phone app is near, the pendant sends everything through it instead
+// (ble_link.cpp) and turns Wi-Fi off to save battery. Wi-Fi comes back when the phone goes.
+//
 // This file: hardware, audio, networking and Wi-Fi. ui.ino: the screens.
 
 #include <Arduino.h>
@@ -21,6 +24,7 @@
 #include <ArduinoJson.h>
 #include <time.h>
 #include <Update.h>
+#include "esp_ota_ops.h"
 #include <vector>
 #include <lvgl.h>
 #include "pin_config.h"   // must come before XPowersLib (defines the PMU chip)
@@ -33,6 +37,7 @@
 #include "certs.h"
 #include "pendant_types.h"
 #include "lcd_dma.h"
+#include "ble_link.h"
 #if __has_include("config.h")
 #include "config.h"
 #else
@@ -89,7 +94,9 @@ volatile bool historyFresh = false, notesFresh = false;   // new data for the sc
 volatile bool wantHistory = false, wantNotes = false;
 volatile bool serverOk = false;
 volatile bool awayMode = false;       // connected through the phone's hotspot
-volatile bool talkUlaw = false;       // this question uses 8-bit audio (away mode)
+volatile bool talkUlaw = false;       // this question uses 8-bit audio (away mode, or through the phone)
+volatile bool wifiOff = false;
+volatile bool netWorking = false;      // the network task is in the middle of something        // Wi-Fi is switched off because the phone carries everything
 
 // timers, reminders and finished background jobs (see fetchEvents)
 std::vector<AlarmItem> alarms;          // guarded by dataLock
@@ -175,10 +182,30 @@ void writeWavHeader(uint8_t *h, uint32_t dataBytes) {
   memcpy(h + 36, "data", 4); putLE32(h + 40, dataBytes);
 }
 
+// ---------------- safe updates ----------------
+// After a wireless update the new firmware is on trial: it's kept only once it has reached the
+// server. If it crashes or restarts before that, the pendant goes back to the previous version
+// on its own, so a bad update can't leave it stuck offline.
+bool verifyRollbackLater() { return true; }   // tells the Arduino core we confirm it ourselves
+void confirmFirmware() {
+  static bool done = false;
+  if (done) return;
+  done = true;
+  esp_ota_img_states_t st;
+  const esp_partition_t *running = esp_ota_get_running_partition();
+  if (running && esp_ota_get_state_partition(running, &st) == ESP_OK && st == ESP_OTA_IMG_PENDING_VERIFY)
+    Serial.println("This update reached the server: keeping it");
+  esp_ota_mark_app_valid_cancel_rollback();
+}
+
 // ---------------- networking ----------------
+// Through the phone (Bluetooth) when it's linked and working, otherwise Wi-Fi.
+bool viaPhone() { return bleLinked() && bleHealthy(); }
+bool netReady() { return viaPhone() || WiFi.status() == WL_CONNECTED; }
+
 bool waitForWifi() {   // the Wi-Fi task reconnects in the background
-  for (int i = 0; i < 40 && WiFi.status() != WL_CONNECTED; i++) delay(250);
-  return WiFi.status() == WL_CONNECTED;
+  for (int i = 0; i < 40 && !netReady(); i++) delay(250);
+  return netReady();
 }
 
 void beginRequest(HTTPClient &http, WiFiClientSecure &client, const String &path) {
@@ -190,11 +217,11 @@ void beginRequest(HTTPClient &http, WiFiClientSecure &client, const String &path
 
 // Reads an HTTP response body as it arrives, undoing "chunked" transfer encoding.
 struct BodyReader {
-  NetworkClient *s;
+  Client *s;
   bool chunked;
   int32_t left = 0;
   bool done = false;
-  BodyReader(NetworkClient *c, bool ch) : s(c), chunked(ch) {}
+  BodyReader(Client *c, bool ch) : s(c), chunked(ch) {}
 
   bool rawRead(uint8_t *buf, size_t n, uint32_t timeoutMs) {
     size_t got = 0;
@@ -231,6 +258,24 @@ struct BodyReader {
     return true;
   }
 
+  // Up to n bytes, whatever has arrived; 0 at the end of the body.
+  size_t readSome(uint8_t *buf, size_t n, uint32_t timeoutMs) {
+    if (chunked) {
+      if (left == 0 && (done || !nextChunk(timeoutMs))) return 0;
+      size_t take = min((size_t)left, n);
+      if (!rawRead(buf, take, timeoutMs)) return 0;
+      left -= take;
+      return take;
+    }
+    uint32_t t0 = millis();
+    while (s->available() <= 0) {
+      if (!s->connected() || millis() - t0 > timeoutMs) return 0;
+      delay(2);
+    }
+    int r = s->read(buf, min((size_t)s->available(), n));
+    return r > 0 ? r : 0;
+  }
+
   bool read(uint8_t *buf, size_t n, uint32_t timeoutMs) {
     if (!chunked) return rawRead(buf, n, timeoutMs);
     size_t got = 0;
@@ -245,6 +290,93 @@ struct BodyReader {
   }
 };
 int readReply(BodyReader &rd, uint32_t tStart, String &question, String &answer, bool &gotAnswer);
+
+String serverHost();
+
+bool readLineFrom(Client &c, String &out, uint32_t timeoutMs) {
+  out = "";
+  uint32_t t0 = millis();
+  while (millis() - t0 < timeoutMs) {
+    if (c.available() > 0) {
+      int ch = c.read();
+      if (ch < 0) continue;
+      if (ch == '\n') return true;
+      if (ch != '\r') out += (char)ch;
+      t0 = millis();
+    } else if (!c.connected()) return false;
+    else delay(2);
+  }
+  return false;
+}
+
+// Reads the status line and headers of a response. Returns the status (0 if none came).
+int readResponseHead(Client &c, bool &chunked, int32_t &length, uint32_t timeoutMs) {
+  String line;
+  chunked = false;
+  length = -1;
+  if (!readLineFrom(c, line, timeoutMs) || line.length() < 12) return 0;
+  int code = line.substring(9, 12).toInt();
+  while (readLineFrom(c, line, 10000) && line.length()) {
+    line.toLowerCase();
+    if (line.startsWith("transfer-encoding:") && line.indexOf("chunked") > 0) chunked = true;
+    if (line.startsWith("content-length:")) length = line.substring(15).toInt();
+  }
+  return code;
+}
+
+// A request through the phone: opens the tunnel and sends it. Leaves the tunnel open for the
+// caller to read the body (then t.stop()). Returns the status, 0 if it didn't get through.
+int phoneRequest(BleTunnel &t, const char *method, const String &path, const uint8_t *body, size_t len, const char *ctype,
+                 bool &chunked, int32_t &length, uint32_t timeoutMs) {
+  if (!t.connect(serverHost().c_str(), 443)) { bleNoteFailure(); return 0; }
+  String req = String(method) + " " + path + " HTTP/1.1\r\nHost: " + serverHost() +
+               "\r\nAuthorization: Bearer " DEVICE_TOKEN "\r\nConnection: close\r\nContent-Length: " + String((unsigned)len) +
+               (ctype ? String("\r\nContent-Type: ") + ctype : String("")) + "\r\n\r\n";
+  bool ok = t.write((const uint8_t *)req.c_str(), req.length()) == req.length();
+  if (ok && len) ok = t.write(body, len) == len;
+  int code = ok ? readResponseHead(t, chunked, length, timeoutMs) : 0;
+  if (code <= 0) { t.stop(); bleNoteFailure(); }
+  return code;
+}
+
+// A small request (JSON back), by Bluetooth through the phone or over Wi-Fi.
+// method is "GET" or "POST" (with an empty body). body gets the response if the status is 200.
+int serverRequest(const char *method, const String &path, String &body, uint32_t timeoutMs) {
+  body = "";
+  if (viaPhone()) {
+    bool chunked; int32_t length;
+    bleSetBusy(true);   // a faster link while this goes through
+    int code = phoneRequest(bleNet, method, path, nullptr, 0, nullptr, chunked, length, timeoutMs);
+    if (code == 200) {
+      BodyReader rd(&bleNet, chunked);
+      static uint8_t buf[512];
+      size_t got;
+      while ((length < 0 || (int32_t)body.length() < length) && (got = rd.readSome(buf, sizeof(buf), timeoutMs)) > 0)
+        body.concat((const char *)buf, got);
+    }
+    if (code > 0) bleNet.stop();
+    bleSetBusy(false);
+    return code;
+  }
+  WiFiClientSecure client;
+  HTTPClient http;
+  beginRequest(http, client, path);
+  http.setTimeout(timeoutMs);
+  int code = strcmp(method, "GET") == 0 ? http.GET() : http.POST((uint8_t *)nullptr, 0);
+  if (code == 200) body = http.getString();
+  http.end();
+  return code;
+}
+
+// Set the clock from the server when it's off (with Wi-Fi off there's no internet time).
+void syncClock(time_t serverNow) {
+  if (serverNow < 1700000000) return;
+  time_t now = time(nullptr);
+  if (now < 1700000000 || abs((long)(now - serverNow)) > 2) {
+    struct timeval tv = { serverNow, 0 };
+    settimeofday(&tv, nullptr);
+  }
+}
 
 // G.711 mu-law: 8-bit audio at half the data, used in away mode (on the phone's hotspot)
 static inline uint8_t ulawEncode(int16_t v) {
@@ -324,13 +456,8 @@ void showError(const String &why) {
 }
 
 void fetchHistory() {
-  WiFiClientSecure client;
-  HTTPClient http;
-  beginRequest(http, client, "/v1/history?limit=30");
-  http.setTimeout(15000);
-  int code = http.GET();
-  String body = code == 200 ? http.getString() : "";
-  http.end();
+  String body;
+  int code = serverRequest("GET", "/v1/history?limit=30", body, 15000);
   serverOk = code == 200;
   JsonDocument doc;
   if (code != 200 || deserializeJson(doc, body)) { historyReady = true; historyFresh = true; return; }
@@ -346,13 +473,8 @@ void fetchHistory() {
 }
 
 void fetchNotes() {
-  WiFiClientSecure client;
-  HTTPClient http;
-  beginRequest(http, client, "/v1/notes");
-  http.setTimeout(15000);
-  int code = http.GET();
-  String body = code == 200 ? http.getString() : "";
-  http.end();
+  String body;
+  int code = serverRequest("GET", "/v1/notes", body, 15000);
   serverOk = code == 200;
   JsonDocument doc;
   if (code != 200 || deserializeJson(doc, body)) { notesReady = true; notesFresh = true; return; }
@@ -370,6 +492,7 @@ void fetchNotes() {
 // ---------------- the audio + network task ----------------
 // ---- streaming upload: connect and send your voice while you are still talking ----
 static WiFiClientSecure talkClient;
+static Client *talkConn = &talkClient;   // this question's connection: Wi-Fi, or the phone (bleTalk)
 volatile size_t recFrames = 0;        // frames captured so far
 volatile bool recDone = false, uploadAbort = false;
 volatile int uploadResult = 0;        // 0 working, 1 sent, -1 failed
@@ -386,10 +509,10 @@ bool writeAll(const uint8_t *d, size_t n) {
   size_t off = 0;
   uint32_t t0 = millis();
   while (off < n) {
-    int w = talkClient.write(d + off, n - off);
+    int w = talkConn->write(d + off, n - off);
     if (w > 0) { off += w; t0 = millis(); }
     else {
-      if (!talkClient.connected() || millis() - t0 > 10000 || uploadAbort) return false;
+      if (!talkConn->connected() || millis() - t0 > 10000 || uploadAbort) return false;
       delay(2);
     }
   }
@@ -416,16 +539,20 @@ void uploadOnce() {
   static int16_t mono[2048];
   static uint8_t ulaw[2048];
   uint32_t t0 = millis();
-  talkClient.setCACert(LE_ROOT_CAS);
-  talkClient.setHandshakeTimeout(10);
   String host = serverHost();
   uploadError[0] = 0;
-  bool ok = WiFi.status() == WL_CONNECTED && talkClient.connect(host.c_str(), 443, 8000);
-  if (ok) Serial.printf("Connected to server in %u ms\n", (unsigned)(millis() - t0));
-  else {
-    talkClient.lastError(uploadError, sizeof(uploadError));
-    Serial.printf("Connect failed after %u ms: %s\n", (unsigned)(millis() - t0), uploadError);
+  bool ok;
+  if (talkConn == &bleTalk) {
+    ok = bleTalk.connect(host.c_str(), 443);
+    if (!ok) snprintf(uploadError, sizeof(uploadError), "the phone couldn't reach the server");
+  } else {
+    talkClient.setCACert(LE_ROOT_CAS);
+    talkClient.setHandshakeTimeout(10);
+    ok = WiFi.status() == WL_CONNECTED && talkClient.connect(host.c_str(), 443, 8000);
+    if (!ok) talkClient.lastError(uploadError, sizeof(uploadError));
   }
+  if (ok) Serial.printf("Connected to server%s in %u ms\n", talkConn == &bleTalk ? " through the phone" : "", (unsigned)(millis() - t0));
+  else Serial.printf("Connect failed after %u ms: %s\n", (unsigned)(millis() - t0), uploadError);
   if (ok) {
     String req = String("POST /v1/talk?raw=1") + (talkUlaw ? "&codec=ulaw" : "") + " HTTP/1.1\r\nHost: " + host +
                  "\r\nAuthorization: Bearer " DEVICE_TOKEN
@@ -455,26 +582,16 @@ void uploadOnce() {
   uploadResult = ok ? 1 : -1;
 }
 
-bool readLine(String &out, uint32_t timeoutMs) {
-  out = "";
-  uint32_t t0 = millis();
-  while (millis() - t0 < timeoutMs) {
-    if (talkClient.available()) {
-      char c = talkClient.read();
-      if (c == '\n') return true;
-      if (c != '\r') out += c;
-      t0 = millis();
-    } else if (!talkClient.connected()) return false;
-    else delay(2);
-  }
-  return false;
-}
+bool readLine(String &out, uint32_t timeoutMs) { return readLineFrom(*talkConn, out, timeoutMs); }
 
 void handleTalk() {
   static int16_t chunk[1024];   // 512 stereo frames = 32 ms
   recFrames = 0; recDone = false; uploadAbort = false; uploadResult = 0;
-  talkUlaw = awayMode;
-  if (talkUlaw) Serial.println("Away mode: 8-bit audio");
+  bool phone = viaPhone();
+  talkConn = phone ? (Client *)&bleTalk : (Client *)&talkClient;
+  talkUlaw = awayMode || phone;   // 8-bit audio: half the data (fits Bluetooth comfortably)
+  if (phone) { bleSetBusy(true); Serial.println("Talking through the phone (Bluetooth)"); }
+  else if (talkUlaw) Serial.println("Away mode: 8-bit audio");
   Serial.printf("Free internal memory %u KB (largest block %u KB)\n",
                 (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024),
                 (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) / 1024));
@@ -500,7 +617,8 @@ void handleTalk() {
   if (heldMs < MIN_REC_MS) {   // a tap, not a question: cancel the upload
     uploadAbort = true;
     for (int i = 0; i < 1500 && uploadResult == 0; i++) delay(10);
-    talkClient.stop();
+    talkConn->stop();
+    if (phone) bleSetBusy(false);
     state = IDLE;
     return;
   }
@@ -536,7 +654,16 @@ void handleTalk() {
   // Fallback: send the whole recording in one request (slower, but reliable).
   HTTPClient http;
   WiFiClientSecure fallbackClient;
-  NetworkClient *body = &talkClient;
+  Client *body = talkConn;
+  if (phone && code != 200 && code != 401 && code != 503) {
+    talkConn->stop();
+    bleSetBusy(false);
+    if (code <= 0) {   // the link itself failed (a server error isn't the phone's fault)
+      bleNoteFailure();
+      showError("Couldn't reach the server through your phone.");
+    } else showError("The server had a problem. Try again.");
+    return;
+  }
   if (code != 200 && code != 401 && code != 503) {
     talkClient.stop();
     if (!waitForWifi()) { showError("No Wi-Fi. Swipe down to check Wi-Fi."); return; }
@@ -555,8 +682,9 @@ void handleTalk() {
     body = http.getStreamPtr();
   }
   if (code != 200) {
-    talkClient.stop();
+    talkConn->stop();
     http.end();
+    if (phone) bleSetBusy(false);
     Serial.printf("Server: %d\n", code);
     serverOk = false;
     if (code == 401) showError("The device token doesn't match the server.");
@@ -570,7 +698,8 @@ void handleTalk() {
   String question, answer;
   bool gotAnswer = false;
   int how = readReply(rd, released, question, answer, gotAnswer);
-  talkClient.stop(); http.end();
+  talkConn->stop(); http.end();
+  if (phone) bleSetBusy(false);
   if (how == 2) { state = SHOW_ERROR; return; }
   if (!gotAnswer && !stopPlayback) { showError(how == 0 ? "No answer came back." : "The connection dropped."); return; }
 
@@ -659,22 +788,25 @@ void dismissAlert() {   // called by the screen
 }
 
 void fetchEvents() {
-  WiFiClientSecure client;
-  HTTPClient http;
   // tell the server how the pendant is doing (the phone app shows it)
+  bool phone = viaPhone();
   String path = String("/v1/events?fw=") + FW_BUILD + "&bat=" + uiBatteryPct() + "&chg=" + (uiCharging() ? 1 : 0) +
-                "&away=" + (awayMode ? 1 : 0) + "&rssi=" + WiFi.RSSI();
-  beginRequest(http, client, path);
-  http.setTimeout(10000);
-  int code = http.GET();
-  String body = code == 200 ? http.getString() : "";
-  http.end();
+                "&away=" + (awayMode && !phone ? 1 : 0) + "&ble=" + (phone ? 1 : 0) +
+                "&rssi=" + (phone ? 0 : WiFi.RSSI());
+  String body;
+  int code = serverRequest("GET", path, body, 10000);
+  serverOk = code == 200;
+  if (serverOk) confirmFirmware();
   JsonDocument doc;
   if (code != 200 || deserializeJson(doc, body)) return;   // keep what we had: alarms still ring offline
+  syncClock((time_t)(doc["now"] | 0L));
   std::vector<AlarmItem> list;
+  xSemaphoreTake(dataLock, portMAX_DELAY);
+  std::vector<String> fired = firedIds;
+  xSemaphoreGive(dataLock);
   for (JsonObject a : doc["alarms"].as<JsonArray>()) {
     String id = (const char *)(a["id"] | "");
-    if (contains(firedIds, id)) continue;
+    if (contains(fired, id)) continue;
     list.push_back(AlarmItem{ id, String((const char *)(a["label"] | "")), String((const char *)(a["kind"] | "timer")), (time_t)a["at"].as<long>() });
   }
   std::vector<String> jobs;
@@ -703,11 +835,13 @@ void checkAlarms() {
   for (size_t i = 0; i < alarms.size(); i++) {
     if (alarms[i].at <= now) { due = alarms[i]; alarms.erase(alarms.begin() + i); break; }
   }
+  if (due.id.length()) {
+    firedIds.push_back(due.id);
+    if (firedIds.size() > 40) firedIds.erase(firedIds.begin());
+    pendingAcks.push_back(due.id);
+  }
   xSemaphoreGive(dataLock);
   if (!due.id.length()) return;
-  firedIds.push_back(due.id);
-  if (firedIds.size() > 40) firedIds.erase(firedIds.begin());
-  pendingAcks.push_back(due.id);
   if (now - due.at > 600) return;   // missed long ago (pendant was off): don't ring now
   bool timer = due.kind == "timer";
   raiseAlert(1, due.id, timer ? String("Time's up") : String("Reminder"), due.label);
@@ -721,12 +855,8 @@ void sendAcks() {   // tell the server which alarms rang and which results were 
     else if (!pendingReads.empty()) { path = "/v1/inbox/" + pendingReads.front() + "/read"; pendingReads.erase(pendingReads.begin()); }
     xSemaphoreGive(dataLock);
     if (!path.length()) return;
-    WiFiClientSecure client;
-    HTTPClient http;
-    beginRequest(http, client, path);
-    http.setTimeout(10000);
-    http.POST((uint8_t *)nullptr, 0);
-    http.end();
+    String ignored;
+    serverRequest("POST", path, ignored, 10000);
   }
 }
 
@@ -738,23 +868,38 @@ void speakInbox() {
   xSemaphoreGive(dataLock);
   if (!waitForWifi()) { showError("No Wi-Fi. Swipe down to check Wi-Fi."); return; }
   state = THINKING;
-  talkUlaw = awayMode;
+  bool phone = viaPhone();
+  talkUlaw = awayMode || phone;
+  String path = "/v1/speak?id=" + id + (talkUlaw ? "&codec=ulaw" : "");
   WiFiClientSecure client;
   HTTPClient http;
-  beginRequest(http, client, "/v1/speak?id=" + id + (talkUlaw ? "&codec=ulaw" : ""));
-  http.setTimeout(30000);
-  const char *wantHeaders[] = { "Transfer-Encoding" };
-  http.collectHeaders(wantHeaders, 1);
-  int code = http.POST((uint8_t *)nullptr, 0);
-  if (code != 200) { http.end(); showError(code == 404 ? "That result is gone." : "Can't reach the server."); return; }
+  int code;
+  bool chunked = false;
+  if (phone) {
+    bleSetBusy(true);
+    int32_t length;
+    code = phoneRequest(bleTalk, "POST", path, nullptr, 0, nullptr, chunked, length, 30000);
+  } else {
+    beginRequest(http, client, path);
+    http.setTimeout(30000);
+    const char *wantHeaders[] = { "Transfer-Encoding" };
+    http.collectHeaders(wantHeaders, 1);
+    code = http.POST((uint8_t *)nullptr, 0);
+    chunked = http.header("Transfer-Encoding").equalsIgnoreCase("chunked");
+  }
+  if (code != 200) {
+    if (phone) { bleTalk.stop(); bleSetBusy(false); } else http.end();
+    showError(code == 404 ? "That result is gone." : "Can't reach the server.");
+    return;
+  }
   xSemaphoreTake(dataLock, portMAX_DELAY);
   questionText = ""; answerText = "";
   xSemaphoreGive(dataLock);
-  BodyReader rd(http.getStreamPtr(), http.header("Transfer-Encoding").equalsIgnoreCase("chunked"));
+  BodyReader rd(phone ? (Client *)&bleTalk : (Client *)http.getStreamPtr(), chunked);
   String title, text;
   bool got = false;
   int how = readReply(rd, millis(), title, text, got);
-  http.end();
+  if (phone) { bleTalk.stop(); bleSetBusy(false); } else http.end();
   if (how == 2) { state = SHOW_ERROR; return; }
   holdAnswer();
   if (state != IDLE && state != SHOW_ERROR) state = IDLE;
@@ -766,13 +911,8 @@ volatile int updateState = 0;   // 0 not checked, 1 checking, 2 up to date, 3 av
 volatile int updatePct = 0;
 
 bool fetchFirmwareInfo(String &build, uint32_t &size, String &md5) {
-  WiFiClientSecure client;
-  HTTPClient http;
-  beginRequest(http, client, "/v1/firmware");
-  http.setTimeout(15000);
-  int code = http.GET();
-  String body = code == 200 ? http.getString() : "";
-  http.end();
+  String body;
+  int code = serverRequest("GET", "/v1/firmware", body, 15000);
   JsonDocument doc;
   if (code != 200 || deserializeJson(doc, body)) return false;
   build = (const char *)(doc["build"] | "");
@@ -794,6 +934,37 @@ void checkUpdate(bool install) {
   updateState = 4;
   updatePct = 0;
   state = UPDATING;
+  if (viaPhone()) {   // through the phone: slower (a minute or two), but no Wi-Fi needed
+    bleSetBusy(true);
+    bool chunked; int32_t length;
+    int code = phoneRequest(bleNet, "GET", "/v1/firmware/pendant.bin", nullptr, 0, nullptr, chunked, length, 30000);
+    if (code != 200 || !Update.begin(size)) {
+      Serial.printf("Update download failed: %d %s\n", code, Update.errorString());
+      if (code > 0) bleNet.stop();
+      bleSetBusy(false); updateState = 5; state = IDLE; return;
+    }
+    Update.setMD5(md5.c_str());
+    BodyReader rd(&bleNet, chunked);
+    static uint8_t buf[2048];
+    size_t written = 0, got;
+    while (written < size && (got = rd.readSome(buf, sizeof(buf), 20000)) > 0) {
+      if (Update.write(buf, got) != got) break;
+      written += got;
+      updatePct = (int)(written * 100 / size);
+    }
+    bleNet.stop();
+    bleSetBusy(false);
+    if (written == size && Update.end()) {
+      Serial.println("Update installed. Restarting.");
+      delay(800);
+      ESP.restart();
+    }
+    Serial.printf("Update failed after %u of %u bytes: %s\n", (unsigned)written, (unsigned)size, Update.errorString());
+    Update.abort();
+    updateState = 5;
+    state = IDLE;
+    return;
+  }
   WiFiClientSecure client;
   HTTPClient http;
   beginRequest(http, client, "/v1/firmware/pendant.bin");
@@ -839,6 +1010,14 @@ void audioTask(void *) {
         if (alertKind == 3) alertRinging = false;   // the morning briefing chimes just once
       }
     }
+  }
+}
+
+// Server check-ins, history, notes and updates run here, on their own, so the audio task is
+// always free the instant you press to talk (a check-in can take a second or more).
+void netTask(void *) {
+  for (;;) {
+    delay(100);
     // check for new timers and finished jobs: right after a question, every 30 s while a
     // background job is running, otherwise every minute (every 10 in away mode, to save the
     // phone's data). Timers set from the phone and "find my pendant" arrive this way.
@@ -849,7 +1028,9 @@ void audioTask(void *) {
     bool acks = !pendingAcks.empty() || !pendingReads.empty();
     xSemaphoreGive(dataLock);
     uint32_t every = jobsRunning ? 30000 : acks ? 5000 : awayMode ? 600000 : 60000;
-    bool netOk = WiFi.status() == WL_CONNECTED && state == IDLE && !talkHeld;
+    if (bleTakeNudge()) wantEvents = true;   // the phone says something changed
+    bool netOk = netReady() && state == IDLE && !talkHeld;
+    netWorking = true;
     if (netOk && (wantEvents || lastEvents == 0 || millis() - lastEvents > every)) {
       wantEvents = false;
       lastEvents = millis();
@@ -860,6 +1041,7 @@ void audioTask(void *) {
     if (wantNotes) { wantNotes = false; if (waitForWifi()) fetchNotes(); else { notesReady = true; notesFresh = true; } }
     if (wantUpdateInstall) { wantUpdateInstall = false; wantUpdateCheck = false; checkUpdate(true); }
     if (wantUpdateCheck) { wantUpdateCheck = false; checkUpdate(false); }
+    netWorking = false;
   }
 }
 
@@ -1099,6 +1281,8 @@ bool connectBest() {
 }
 
 void wifiTask(void *) {
+  uint32_t phoneSeenAt = 0;      // last time the phone was linked
+  bool portalByItself = false;   // the setup hotspot opened on its own (not from the menu)
   int failedRounds = 0;
   bool timeStarted = false;
   bool scanning = false;
@@ -1107,7 +1291,7 @@ void wifiTask(void *) {
   for (;;) {
     if (portalOpenRequest) {
       portalOpenRequest = false;
-      if (!portalActive && (state == IDLE || state == NO_WIFI || state == SHOW_ERROR)) startPortal();
+      if (!portalActive && (state == IDLE || state == NO_WIFI || state == SHOW_ERROR)) { startPortal(); portalByItself = false; }
       failedRounds = 0;
     }
     if (portalCloseRequest) {
@@ -1115,17 +1299,53 @@ void wifiTask(void *) {
       if (portalActive) stopPortal();
       failedRounds = 0;
     }
+    if (bleLinked()) phoneSeenAt = millis() ? millis() : 1;
+    bool phoneLately = phoneSeenAt && millis() - phoneSeenAt < 600000;
+    if (portalActive && portalByItself && viaPhone()) {   // the phone is back: it can do the job
+      stopPortal();
+      portalByItself = false;
+      state = IDLE;
+    }
     if (portalActive) {
       dns.processNextRequest();
       web.handleClient();
       delay(5);
       continue;
     }
+    // The phone is linked over Bluetooth: it carries everything, so switch Wi-Fi off (after
+    // the link has held for a few seconds, and only while idle). Back on when the phone goes.
+    static uint32_t linkedSince = 0;
+    if (viaPhone()) {
+      if (!linkedSince) linkedSince = millis();
+      if (!wifiOff && millis() - linkedSince > 5000 && state == IDLE && !talkHeld && !netWorking) {
+        WiFi.disconnect(true);
+        WiFi.mode(WIFI_OFF);
+        wifiOff = true;
+        awayMode = false;
+        scanning = false;
+        Serial.println("Wi-Fi off: the phone is connected over Bluetooth");
+      }
+      if (state == NO_WIFI) state = IDLE;
+      delay(500);
+      continue;
+    }
+    linkedSince = 0;
+    if (wifiOff) {
+      WiFi.mode(WIFI_STA);
+      WiFi.setSleep(true);
+      wifiOff = false;
+      failedRounds = 0;
+      Serial.println("Wi-Fi back on: the phone isn't connected");
+    }
     if (WiFi.status() != WL_CONNECTED) {
       awayMode = false;
       scanning = false;
       if (state == IDLE) state = NO_WIFI;
-      if (knownNetworks().empty()) { startPortal(); continue; }
+      if (knownNetworks().empty()) {   // nothing saved: offer setup (unless the phone may link soon)
+        if (millis() > 20000 && !phoneLately) { startPortal(); portalByItself = true; }
+        else delay(500);
+        continue;
+      }
       if (connectBest()) {
         awayMode = isPhone(WiFi.SSID());
         Serial.printf("Wi-Fi connected to %s (%s)%s\n", WiFi.SSID().c_str(), WiFi.localIP().toString().c_str(),
@@ -1135,8 +1355,9 @@ void wifiTask(void *) {
         lastRoamScan = millis();
         if (!timeStarted) { configTzTime(TIMEZONE, "pool.ntp.org", "time.nist.gov"); timeStarted = true; wantUpdateCheck = true; }
         if (state == NO_WIFI) state = IDLE;
-      } else if (++failedRounds >= 3 && state == NO_WIFI) {
+      } else if (++failedRounds >= 3 && state == NO_WIFI && !phoneLately) {
         startPortal();   // nothing known is in range: offer setup
+        portalByItself = true;
         failedRounds = 0;
       }
     } else {
@@ -1221,14 +1442,18 @@ void setup() {
     if (!known) saveNetwork(WIFI_SSID, WIFI_PASS);
   }
   WiFi.mode(WIFI_STA);
-  WiFi.setSleep(false);
+  WiFi.setSleep(true);   // required with Bluetooth on, and it saves battery
   WiFi.setAutoReconnect(false);   // wifiTask picks the network (saved Wi-Fi first, then the phone)
   loadNetworks();
   if (state != SHOW_ERROR) state = NO_WIFI;
+  setenv("TZ", TIMEZONE, 1);   // local time even before (or without) Wi-Fi
+  tzset();
+  bleInit(DEVICE_TOKEN, FW_BUILD);
 
   xTaskCreatePinnedToCore(audioTask, "audio", 16384, nullptr, 5, &audioTaskHandle, 0);
   xTaskCreatePinnedToCore(wifiTask, "wifi", 8192, nullptr, 2, nullptr, 0);
   xTaskCreatePinnedToCore(uploaderTask, "upload", 12288, nullptr, 4, &uploaderHandle, 0);
+  xTaskCreatePinnedToCore(netTask, "net", 12288, nullptr, 3, nullptr, 0);
   Serial.printf("Pendant ready (firmware %s)\n", FW_BUILD);
 }
 

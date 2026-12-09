@@ -31,6 +31,7 @@ struct SettingsView: View {
                     }
                     .listRowBackground(Color.pCard)
                 }
+                if !app.isDemo { bluetoothSection }
                 pairingSection
             }
             .scrollContentBackground(.hidden)
@@ -123,6 +124,29 @@ struct SettingsView: View {
             Button("Turn on notifications") { Task { await app.enablePush() } }
                 .foregroundStyle(Color.pLink)
         }
+    }
+
+    @ViewBuilder private var bluetoothSection: some View {
+        let link = LinkStatus.shared
+        Section {
+            Toggle("Connect over Bluetooth", isOn: Binding(
+                get: { UserDefaults.standard.object(forKey: PendantLink.enabledKey) as? Bool ?? true },
+                set: { on in
+                    UserDefaults.standard.set(on, forKey: PendantLink.enabledKey)
+                    if on, let p = app.pairing { PendantLink.shared.start(pairing: p) } else { PendantLink.shared.stop() }
+                }))
+            LabeledContent("Status") {
+                HStack(spacing: 6) {
+                    if link.isLinked { Circle().fill(Color.pGreen).frame(width: 8, height: 8) }
+                    Text(link.title).foregroundStyle(link.isLinked ? Color.pText : Color.pSecondary)
+                }
+            }
+        } header: {
+            Text("Pendant link")
+        } footer: {
+            Text("When your phone is nearby, the pendant uses its internet over Bluetooth and turns its own Wi-Fi off to save battery. Away from your phone it goes back to Wi-Fi.")
+        }
+        .listRowBackground(Color.pCard)
     }
 
     private var pairingSection: some View {

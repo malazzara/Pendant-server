@@ -26,10 +26,16 @@ struct PendantCard: View {
                             stat(icon: batteryIcon(p), tint: p.battery >= 0 && p.battery <= 15 ? .pAmber : .pText,
                                  value: p.battery >= 0 ? "\(p.battery)%" : "—",
                                  caption: p.charging ? "Charging" : "Battery")
-                            stat(icon: p.away ? "iphone.radiowaves.left.and.right" : "wifi", tint: .pText,
-                                 value: p.away ? "Away" : "Wi-Fi", caption: p.away ? "via phone" : "Network")
-                            stat(icon: "cellularbars", tint: .pText, value: signalText(p.rssi), caption: "Signal",
-                                 variable: signalLevel(p.rssi))
+                            if p.ble == true {
+                                stat(icon: "antenna.radiowaves.left.and.right", tint: .pText,
+                                     value: "Bluetooth", caption: "via phone")
+                                stat(icon: "wifi.slash", tint: .pText, value: "Off", caption: "Wi-Fi, saving battery")
+                            } else {
+                                stat(icon: p.away ? "iphone.radiowaves.left.and.right" : "wifi", tint: .pText,
+                                     value: p.away ? "Away" : "Wi-Fi", caption: p.away ? "via phone" : "Network")
+                                stat(icon: "cellularbars", tint: .pText, value: signalText(p.rssi), caption: "Signal",
+                                     variable: signalLevel(p.rssi))
+                            }
                         }
                         Text("Firmware \(p.fw)").font(.footnote).foregroundStyle(Color.pTertiary)
                         if let find { findButton(find) }

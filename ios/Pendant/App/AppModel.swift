@@ -68,10 +68,12 @@ final class AppModel {
         pairing = new
         api = LiveAPI(pairing: new)
         selectedTab = .home
+        PendantLink.shared.start(pairing: new)
         Task { await enablePush() }
     }
 
     func forget() {
+        PendantLink.shared.forget()
         Keychain.delete()
         pairing = nil
         isDemo = false

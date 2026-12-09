@@ -23,6 +23,8 @@ struct PendantStatus: Decodable, Sendable {
     var charging: Bool
     var away: Bool
     var rssi: Int
+    /// Linked to the phone over Bluetooth (Wi-Fi off). Missing from older servers.
+    var ble: Bool?
 
     var seenDate: Date { Date(timeIntervalSince1970: seen) }
     /// It checks in every 10 minutes when idle.

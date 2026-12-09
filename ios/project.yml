@@ -46,7 +46,8 @@ targets:
           UIColorName: LaunchBackground
         UIUserInterfaceStyle: Dark
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]   # Apple rejects uploads without all four
-        UIBackgroundModes: [remote-notification]
+        UIBackgroundModes: [remote-notification, bluetooth-central]
+        NSBluetoothAlwaysUsageDescription: Pendant connects to your pendant over Bluetooth, so it can use your phone's internet and keep its Wi-Fi off to save battery.
         NSMicrophoneUsageDescription: Pendant listens while you hold the mic button, so you can talk to it like the pendant.
         NSCameraUsageDescription: Pendant uses the camera to scan the pairing code shown by your server.
         ITSAppUsesNonExemptEncryption: false

@@ -22,6 +22,8 @@
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>Pendant connects to your pendant over Bluetooth, so it can use your phone's internet and keep its Wi-Fi off to save battery.</string>
 	<key>NSCameraUsageDescription</key>
 	<string>Pendant uses the camera to scan the pairing code shown by your server.</string>
 	<key>NSMicrophoneUsageDescription</key>
@@ -29,6 +31,7 @@
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>remote-notification</string>
+		<string>bluetooth-central</string>
 	</array>
 	<key>UILaunchScreen</key>
 	<dict>

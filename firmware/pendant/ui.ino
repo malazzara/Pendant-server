@@ -65,6 +65,7 @@ static lv_obj_t *alertOrb, *alertTitleLbl, *alertTextLbl, *alertHint;
 static bool screenOff = false, swallowTouch = false;
 static uint32_t lastActivity = 0;
 static bool pressing = false, holdStarted = false, gestureBlocked = false, histAtTop = true;
+static bool swipeFired = false;   // this touch already turned into a swipe
 static int16_t px0, py0, lastX, lastY;
 static uint32_t pressT0;
 static int pendingSwipe = 0;     // 1 up, 2 down, 3 left, 4 right
@@ -186,6 +187,11 @@ static lv_obj_t *mkRipple(lv_obj_t *p, int delayMs) {
   lv_obj_set_style_border_width(r, 2, 0);
   lv_obj_set_style_border_color(r, lv_color_hex(0xFF6252), 0);
   rippleExec(r, 0);
+  return r;
+}
+
+// The ripples run only while the listening screen is up (they cost a redraw every frame).
+static void startRipple(lv_obj_t *r, int delayMs) {
   lv_anim_t a;
   lv_anim_init(&a);
   lv_anim_set_var(&a, r);
@@ -196,7 +202,6 @@ static lv_obj_t *mkRipple(lv_obj_t *p, int delayMs) {
   lv_anim_set_repeat_count(&a, LV_ANIM_REPEAT_INFINITE);
   lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
   lv_anim_start(&a);
-  return r;
 }
 
 // ---------------- the morphing orb ----------------
@@ -205,7 +210,7 @@ static lv_obj_t *mkRipple(lv_obj_t *p, int delayMs) {
 struct OrbLook { const lv_img_dsc_t *img; int d, cy, pulseLo, pulseHi, pulseMs; };
 enum { LOOK_NONE = -1, LOOK_HOME, LOOK_LISTEN, LOOK_THINK, LOOK_SPEAK };
 static const OrbLook LOOKS[] = {
-  { &orb_teal, 108, 307, 108, 115, 2000 },    // home: slow breathing
+  { &orb_teal, 108, 307, 0, 0, 0 },          // home: still (breathing cost a redraw every frame)
   { &orb_coral, 196, LISTEN_CY, 0, 0, 0 },    // listening: follows your voice
   { &orb_amber, 150, 173, 135, 162, 700 },    // thinking: quick pulse
   { &orb_blue, 64, 84, 62, 72, 350 },         // speaking: small, lively
@@ -393,7 +398,7 @@ bool uiCharging() { return charging; }
 
 // The line under the orb: the next timer counting down, a job in progress, or the usual hint.
 static String homeHintText(State st) {
-  if (st == NO_WIFI) return "Connecting to Wi-Fi...";
+  if (st == NO_WIFI) return "Connecting...";
   time_t now = time(nullptr);
   String out;
   xSemaphoreTake(dataLock, portMAX_DELAY);
@@ -418,10 +423,12 @@ static void enterScreen(Scr s);
 
 static void go(Scr s, lv_scr_load_anim_t anim) {
   if (s == cur) return;
+  if (cur == S_LISTEN) { lv_anim_del(ripple1, rippleExec); lv_anim_del(ripple2, rippleExec); }
   cur = s;
+  if (s == S_LISTEN) { startRipple(ripple1, 0); startRipple(ripple2, 800); }
   enterScreen(s);
   orbForScreen(s);
-  lv_scr_load_anim(scr[s], anim, 180, 0, false);
+  lv_scr_load_anim(scr[s], anim, 150, 0, false);   // short: fewer frames to draw, feels snappier
 }
 
 static void startTalk() {
@@ -473,7 +480,6 @@ static void handleSwipe(int dir) {
 static void wakeScreen() {
   if (screenOff) {
     screenOff = false;
-    WiFi.setSleep(false);   // full-speed Wi-Fi while you're using it
     panelBrightness(setBrightness * 255 / 100);
   }
   lastActivity = millis();
@@ -525,7 +531,7 @@ static void touchCb(lv_indev_drv_t *drv, lv_indev_data_t *data) {
     lastActivity = millis();
     lastX = x[0]; lastY = y[0];
     if (!pressing) {
-      pressing = true; holdStarted = false;
+      pressing = true; holdStarted = false; swipeFired = false;
       px0 = lastX; py0 = lastY; pressT0 = millis();
       histAtTop = (cur != S_HISTORY) || lv_obj_get_scroll_y(histList) <= 0;
     }
@@ -536,10 +542,17 @@ static void touchCb(lv_indev_drv_t *drv, lv_indev_data_t *data) {
       holdStarted = true;
       startTalk();
     }
+    // A swipe happens as soon as the finger has clearly moved one way, not when it lifts.
+    int dx = lastX - px0, dy = lastY - py0;
+    if (!holdStarted && !swipeFired && !gestureBlocked && max(abs(dx), abs(dy)) >= 40) {
+      swipeFired = true;
+      pendingSwipe = abs(dy) > abs(dx) ? (dy > 0 ? 2 : 1) : (dx > 0 ? 4 : 3);
+    }
+    if (swipeFired) data->state = LV_INDEV_STATE_REL;   // the rest of this touch doesn't press the new screen
   } else if (pressing) {
     pressing = false;
     if (holdStarted) { stopTalk(); holdStarted = false; }
-    else if (!gestureBlocked) {
+    else if (!gestureBlocked && !swipeFired) {
       int dx = lastX - px0, dy = lastY - py0;
       if (max(abs(dx), abs(dy)) >= 50) pendingSwipe = abs(dy) > abs(dx) ? (dy > 0 ? 2 : 1) : (dx > 0 ? 4 : 3);
       else if (millis() - pressT0 < 400 || cur == S_ALERT) pendingTap = true;
@@ -596,7 +609,7 @@ static void buildSpeak() {
 }
 
 static void refreshTiles() {
-  bool on[4] = { WiFi.status() == WL_CONNECTED, setMic, setQuiet, false };
+  bool on[4] = { WiFi.status() == WL_CONNECTED || bleLinked(), setMic, setQuiet, false };
   const char *icons[4] = { ICON_WIFI, setMic ? ICON_MIC : ICON_MIC_OFF, ICON_MOON, ICON_GEAR };
   const char *labels[4] = { "Wi-Fi", setMic ? "Mic on" : "Mic off", "Quiet", "Settings" };
   for (int i = 0; i < 4; i++) {
@@ -725,7 +738,7 @@ static lv_obj_t *addSettingRow(lv_obj_t *list, const char *name, const char *val
 }
 
 static void refreshSettings() {
-  setText(setWifiVal, WiFi.status() != WL_CONNECTED ? "Not connected"
+  setText(setWifiVal, bleLinked() ? "Off (phone connected)" : WiFi.status() != WL_CONNECTED ? "Not connected"
                                 : awayMode ? "Phone (away)" : WiFi.SSID().c_str());
   setText(setSleepVal, sleepLabel().c_str());
   setText(setServerVal, serverOk ? "Connected" : "Not checked");
@@ -1174,7 +1187,7 @@ void uiLoop() {
   if (st != lastState) {
     if (st != IDLE && st != NO_WIFI) wakeScreen();
     switch (st) {
-      case LISTENING: go(S_LISTEN, LV_SCR_LOAD_ANIM_FADE_ON); break;
+      case LISTENING: go(S_LISTEN, LV_SCR_LOAD_ANIM_NONE); break;   // instant: you see it the moment you press
       case THINKING: go(S_THINK, LV_SCR_LOAD_ANIM_FADE_ON); break;
       case SPEAKING: go(S_SPEAK, LV_SCR_LOAD_ANIM_FADE_ON); break;
       case SHOW_ERROR: go(S_MESSAGE, LV_SCR_LOAD_ANIM_FADE_ON); enterScreen(S_MESSAGE); break;
@@ -1246,7 +1259,8 @@ void uiLoop() {
     }
     String status = batteryPct >= 0 ? String(batteryPct) + "%" + (charging ? " charging" : "") : String("");
     setText(chargeState, charging ? "Charging" : "Charged");
-    String net = WiFi.status() != WL_CONNECTED ? String("No Wi-Fi") : awayMode ? String("Away \xC2\xB7 phone") : WiFi.SSID();
+    String net = bleLinked() ? String("Phone \xC2\xB7 Bluetooth") : WiFi.status() != WL_CONNECTED ? String("No Wi-Fi")
+               : awayMode ? String("Away \xC2\xB7 phone") : WiFi.SSID();
     setText(homeStatus, (status + "  \xC2\xB7  " + net).c_str());
     setText(quickStatus, (String(t) + "  \xC2\xB7  " + status).c_str());
     setText(homeHint, homeHintText(st).c_str());
@@ -1280,7 +1294,6 @@ void uiLoop() {
       screenOff = true;
       alertRinging = false;
       panelBrightness(0);
-      WiFi.setSleep(true);    // let the radio doze between beacons: a big battery saver
       // an unanswered alert stays put, so it's there when you wake the screen
       if (cur != S_HOME && !(cur == S_ALERT && alertKind)) { cur = S_HOME; lv_scr_load(scr[S_HOME]); orbForScreen(S_HOME); }
     }

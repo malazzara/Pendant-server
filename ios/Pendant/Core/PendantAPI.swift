@@ -81,7 +81,12 @@ struct LiveAPI: PendantAPI {
         }
         guard let http = response as? HTTPURLResponse else { throw APIError.badResponse }
         switch http.statusCode {
-        case 200..<300: return data
+        case 200..<300:
+            #if !WIDGET_EXTENSION
+            // Something changed (a timer, find my pendant...): tell the pendant to check now.
+            if method != "GET" { PendantLink.shared.nudge() }
+            #endif
+            return data
         case 401: throw APIError.unauthorized
         default:
             let detail = (try? JSONDecoder().decode(ErrorBody.self, from: data))?.detail ?? ""
