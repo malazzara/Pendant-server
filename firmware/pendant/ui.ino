@@ -437,6 +437,7 @@ static void handleSwipe(int dir) {
 static void wakeScreen() {
   if (screenOff) {
     screenOff = false;
+    WiFi.setSleep(false);   // full-speed Wi-Fi while you're using it
     panel->setBrightness(setBrightness * 255 / 100);
   }
   lastActivity = millis();
@@ -1126,6 +1127,7 @@ void uiLoop() {
     } else if (!pluggedIn) {
       screenOff = true;
       panel->setBrightness(0);
+      WiFi.setSleep(true);    // let the radio doze between beacons: a big battery saver
       if (cur != S_HOME) { cur = S_HOME; lv_scr_load(scr[S_HOME]); orbForScreen(S_HOME); }
     }
   }
