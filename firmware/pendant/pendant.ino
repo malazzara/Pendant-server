@@ -88,6 +88,17 @@ volatile bool serverOk = false;
 volatile bool awayMode = false;       // connected through the phone's hotspot
 volatile bool talkUlaw = false;       // this question uses 8-bit audio (away mode)
 
+// timers, reminders and finished background jobs (see fetchEvents)
+std::vector<AlarmItem> alarms;          // guarded by dataLock
+std::vector<String> runningJobs;        // titles, guarded by dataLock
+std::vector<String> firedIds, seenInbox, pendingAcks, pendingReads;
+volatile bool wantEvents = false;
+volatile int alertKind = 0;             // 0 none, 1 timer/reminder, 2 job finished
+volatile bool alertRinging = false;
+volatile uint32_t alertEpoch = 0;       // bumps when a new alert should show
+String alertTitle, alertText, alertId;  // guarded by dataLock
+volatile bool wantSpeakInbox = false;
+
 // settings (saved in flash)
 int setVolume = SPEAKER_VOLUME;
 int setBrightness = 80;                // percent
@@ -229,6 +240,7 @@ struct BodyReader {
     return true;
   }
 };
+int readReply(BodyReader &rd, uint32_t tStart, String &question, String &answer, bool &gotAnswer);
 
 // G.711 mu-law: 8-bit audio at half the data, used in away mode (on the phone's hotspot)
 static inline uint8_t ulawEncode(int16_t v) {
@@ -272,6 +284,32 @@ void playPcm(const uint8_t *pcm, size_t bytes) {   // 16 kHz mono -> both speake
 void speakerSilence() {
   static int16_t zeros[1024] = { 0 };
   for (int i = 0; i < 8; i++) i2s.write((uint8_t *)zeros, sizeof(zeros));
+}
+
+// A soft two-note chime (for timers, reminders and finished jobs). Silent in quiet mode.
+void playChime() {
+  if (setQuiet) return;
+  static int16_t stereo[1024];
+  const float notes[2] = { 1046.5f, 1568.0f };   // C6 then G6
+  const int lens[2] = { 2600, 5600 };             // samples at 16 kHz
+  digitalWrite(PA, HIGH);
+  delay(10);
+  for (int k = 0; k < 2; k++) {
+    float ph = 0, step = 2.0f * PI * notes[k] / SAMPLE_RATE;
+    for (int i = 0; i < lens[k]; i += 512) {
+      int n = min(512, lens[k] - i);
+      for (int j = 0; j < n; j++) {
+        float t = (float)(i + j) / lens[k];
+        float env = min(1.0f, (i + j) / 80.0f) * expf(-4.0f * t);
+        int16_t v = (int16_t)(9000.0f * env * (sinf(ph) + 0.25f * sinf(2 * ph)));
+        ph += step;
+        stereo[2 * j] = v; stereo[2 * j + 1] = v;
+      }
+      i2s.write((uint8_t *)stereo, n * 4);
+    }
+  }
+  speakerSilence();
+  digitalWrite(PA, LOW);
 }
 
 void showError(const String &why) {
@@ -525,14 +563,36 @@ void handleTalk() {
   }
   serverOk = true;
   BodyReader rd(body, chunked);
+  String question, answer;
+  bool gotAnswer = false;
+  int how = readReply(rd, released, question, answer, gotAnswer);
+  talkClient.stop(); http.end();
+  if (how == 2) { state = SHOW_ERROR; return; }
+  if (!gotAnswer && !stopPlayback) { showError(how == 0 ? "No answer came back." : "The connection dropped."); return; }
 
+  xSemaphoreTake(dataLock, portMAX_DELAY);
+  historyItems.insert(historyItems.begin(), HistoryItem{ question, answer, time(nullptr) });
+  if (historyItems.size() > 30) historyItems.pop_back();
+  xSemaphoreGive(dataLock);
+  wantEvents = true;   // a timer or background job may have just been set
+  holdAnswer();
+}
+
+// keep the answer up a little after the audio ends (longer in quiet mode)
+void holdAnswer() {
+  int holdTenths = setQuiet ? 120 : 40;
+  for (int i = 0; i < holdTenths && !stopPlayback && !talkHeld; i++) delay(100);
+  if (state == SPEAKING) state = IDLE;
+}
+
+// Reads the frames of a spoken answer (see talk.py), shows the text and plays the audio.
+// Returns 0 finished, 1 stopped or cut off, 2 the server sent an error (errorText is set).
+int readReply(BodyReader &rd, uint32_t tStart, String &question, String &answer, bool &gotAnswer) {
   static uint8_t *payload = nullptr;
   const size_t PAYLOAD_MAX = 65536;
   if (!payload) payload = (uint8_t *)ps_malloc(PAYLOAD_MAX);
-  bool speakerOn = false, finished = false, gotAnswer = false;
-  String question, answer;
+  bool speakerOn = false, finished = false;
   stopPlayback = false;
-  uint32_t tStart = released;   // timings below are from when you let go
 
   while (!stopPlayback) {
     uint8_t h[4];
@@ -555,7 +615,7 @@ void handleTalk() {
         replyEpoch++;
         state = SPEAKING;
       }
-      if (kind == 'E') { talkClient.stop(); http.end(); if (speakerOn) { speakerSilence(); digitalWrite(PA, LOW); } state = SHOW_ERROR; return; }
+      if (kind == 'E') { if (speakerOn) { speakerSilence(); digitalWrite(PA, LOW); } return 2; }
     } else if (kind == 'A') {
       if (setQuiet) continue;
       if (!speakerOn) { digitalWrite(PA, HIGH); delay(10); speakerOn = true; }
@@ -566,18 +626,127 @@ void handleTalk() {
     }
   }
   if (speakerOn) { speakerSilence(); digitalWrite(PA, LOW); }
-  talkClient.stop(); http.end();
-  Serial.printf("Talk done in %u ms (%s)\n", (unsigned)(millis() - tStart), finished ? "complete" : stopPlayback ? "stopped" : "cut off");
-  if (!gotAnswer && !stopPlayback) { showError(finished ? "No answer came back." : "The connection dropped."); return; }
+  Serial.printf("Reply done in %u ms (%s)\n", (unsigned)(millis() - tStart), finished ? "complete" : stopPlayback ? "stopped" : "cut off");
+  return finished ? 0 : 1;
+}
 
+// ---------------- timers, reminders, finished jobs ----------------
+bool contains(const std::vector<String> &v, const String &x) {
+  for (auto &e : v) if (e == x) return true;
+  return false;
+}
+
+void raiseAlert(int kind, const String &id, const String &title, const String &text) {
   xSemaphoreTake(dataLock, portMAX_DELAY);
-  historyItems.insert(historyItems.begin(), HistoryItem{ question, answer, time(nullptr) });
-  if (historyItems.size() > 30) historyItems.pop_back();
+  alertTitle = title; alertText = text; alertId = id;
   xSemaphoreGive(dataLock);
-  // keep the answer up a little after the audio ends (longer in quiet mode)
-  int holdTenths = setQuiet ? 120 : 40;
-  for (int i = 0; i < holdTenths && !stopPlayback && !talkHeld; i++) delay(100);
-  if (state == SPEAKING) state = IDLE;
+  alertKind = kind;
+  alertRinging = true;
+  alertEpoch++;
+  Serial.printf("Alert: %s - %s\n", title.c_str(), text.c_str());
+}
+
+void dismissAlert() {   // called by the screen
+  if (alertKind == 2) { xSemaphoreTake(dataLock, portMAX_DELAY); pendingReads.push_back(alertId); xSemaphoreGive(dataLock); }
+  alertRinging = false;
+  alertKind = 0;
+}
+
+void fetchEvents() {
+  WiFiClientSecure client;
+  HTTPClient http;
+  beginRequest(http, client, "/v1/events");
+  http.setTimeout(10000);
+  int code = http.GET();
+  String body = code == 200 ? http.getString() : "";
+  http.end();
+  JsonDocument doc;
+  if (code != 200 || deserializeJson(doc, body)) return;   // keep what we had: alarms still ring offline
+  std::vector<AlarmItem> list;
+  for (JsonObject a : doc["alarms"].as<JsonArray>()) {
+    String id = (const char *)(a["id"] | "");
+    if (contains(firedIds, id)) continue;
+    list.push_back(AlarmItem{ id, String((const char *)(a["label"] | "")), String((const char *)(a["kind"] | "timer")), (time_t)a["at"].as<long>() });
+  }
+  std::vector<String> jobs;
+  for (JsonVariant j : doc["jobs"].as<JsonArray>()) jobs.push_back(String((const char *)(j | "")));
+  xSemaphoreTake(dataLock, portMAX_DELAY);
+  alarms = list;
+  runningJobs = jobs;
+  xSemaphoreGive(dataLock);
+  for (JsonObject it : doc["inbox"].as<JsonArray>()) {   // a background job finished
+    String id = (const char *)(it["id"] | "");
+    if (contains(seenInbox, id) || alertKind) continue;
+    seenInbox.push_back(id);
+    if (seenInbox.size() > 40) seenInbox.erase(seenInbox.begin());
+    raiseAlert(2, id, String((const char *)(it["title"] | "Done")), String((const char *)(it["text"] | "")));
+    break;   // one at a time
+  }
+}
+
+void checkAlarms() {
+  time_t now = time(nullptr);
+  if (now < 1700000000) return;   // clock not set yet
+  xSemaphoreTake(dataLock, portMAX_DELAY);
+  AlarmItem due{ "", "", "", 0 };
+  for (size_t i = 0; i < alarms.size(); i++) {
+    if (alarms[i].at <= now) { due = alarms[i]; alarms.erase(alarms.begin() + i); break; }
+  }
+  xSemaphoreGive(dataLock);
+  if (!due.id.length()) return;
+  firedIds.push_back(due.id);
+  if (firedIds.size() > 40) firedIds.erase(firedIds.begin());
+  pendingAcks.push_back(due.id);
+  if (now - due.at > 600) return;   // missed long ago (pendant was off): don't ring now
+  bool timer = due.kind == "timer";
+  raiseAlert(1, due.id, timer ? String("Time's up") : String("Reminder"), due.label);
+}
+
+void sendAcks() {   // tell the server which alarms rang and which results were seen
+  while (true) {
+    String path;
+    xSemaphoreTake(dataLock, portMAX_DELAY);
+    if (!pendingAcks.empty()) { path = "/v1/alarms/" + pendingAcks.front() + "/done"; pendingAcks.erase(pendingAcks.begin()); }
+    else if (!pendingReads.empty()) { path = "/v1/inbox/" + pendingReads.front() + "/read"; pendingReads.erase(pendingReads.begin()); }
+    xSemaphoreGive(dataLock);
+    if (!path.length()) return;
+    WiFiClientSecure client;
+    HTTPClient http;
+    beginRequest(http, client, path);
+    http.setTimeout(10000);
+    http.POST((uint8_t *)nullptr, 0);
+    http.end();
+  }
+}
+
+// Read a finished job's result out loud (the server marks it as seen).
+void speakInbox() {
+  String id;
+  xSemaphoreTake(dataLock, portMAX_DELAY);
+  id = alertId;
+  xSemaphoreGive(dataLock);
+  if (!waitForWifi()) { showError("No Wi-Fi. Swipe down to check Wi-Fi."); return; }
+  state = THINKING;
+  talkUlaw = awayMode;
+  WiFiClientSecure client;
+  HTTPClient http;
+  beginRequest(http, client, "/v1/speak?id=" + id + (talkUlaw ? "&codec=ulaw" : ""));
+  http.setTimeout(30000);
+  const char *wantHeaders[] = { "Transfer-Encoding" };
+  http.collectHeaders(wantHeaders, 1);
+  int code = http.POST((uint8_t *)nullptr, 0);
+  if (code != 200) { http.end(); showError(code == 404 ? "That result is gone." : "Can't reach the server."); return; }
+  xSemaphoreTake(dataLock, portMAX_DELAY);
+  questionText = ""; answerText = "";
+  xSemaphoreGive(dataLock);
+  BodyReader rd(http.getStreamPtr(), http.header("Transfer-Encoding").equalsIgnoreCase("chunked"));
+  String title, text;
+  bool got = false;
+  int how = readReply(rd, millis(), title, text, got);
+  http.end();
+  if (how == 2) { state = SHOW_ERROR; return; }
+  holdAnswer();
+  if (state != IDLE && state != SHOW_ERROR) state = IDLE;
 }
 
 // ---------------- wireless updates ----------------
@@ -641,6 +810,31 @@ void checkUpdate(bool install) {
 void audioTask(void *) {
   for (;;) {
     if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(200))) handleTalk();
+    checkAlarms();
+    if (wantSpeakInbox) { wantSpeakInbox = false; speakInbox(); }
+    // ring every few seconds for up to a minute, while nothing else is using the speaker
+    static uint32_t lastChime = 0, ringStart = 0, lastEpoch = 0;
+    if (alertEpoch != lastEpoch) { lastEpoch = alertEpoch; ringStart = millis(); lastChime = 0; }
+    if (alertRinging && state == IDLE && millis() - lastChime > 3000) {
+      if (millis() - ringStart > 60000) alertRinging = false;
+      else { playChime(); lastChime = millis(); }
+    }
+    // check for new timers and finished jobs: right after a question, every 30 s while a
+    // background job is running, otherwise every 10 minutes (each check briefly uses the network)
+    static uint32_t lastEvents = 0;
+    bool jobsRunning;
+    xSemaphoreTake(dataLock, portMAX_DELAY);
+    jobsRunning = !runningJobs.empty();
+    bool acks = !pendingAcks.empty() || !pendingReads.empty();
+    xSemaphoreGive(dataLock);
+    uint32_t every = jobsRunning ? 30000 : acks ? 5000 : 600000;
+    bool netOk = WiFi.status() == WL_CONNECTED && state == IDLE && !talkHeld;
+    if (netOk && (wantEvents || lastEvents == 0 || millis() - lastEvents > every)) {
+      wantEvents = false;
+      lastEvents = millis();
+      fetchEvents();
+      sendAcks();
+    }
     if (wantHistory) { wantHistory = false; if (waitForWifi()) fetchHistory(); else { historyReady = true; historyFresh = true; } }
     if (wantNotes) { wantNotes = false; if (waitForWifi()) fetchNotes(); else { notesReady = true; notesFresh = true; } }
     if (wantUpdateInstall) { wantUpdateInstall = false; wantUpdateCheck = false; checkUpdate(true); }

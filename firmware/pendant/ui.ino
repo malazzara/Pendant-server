@@ -56,6 +56,7 @@ static lv_obj_t *histList, *detailWhen, *detailQ, *detailA, *detailBox;
 static lv_obj_t *notesList;
 static lv_obj_t *chargeTime, *chargeArc, *chargePct, *chargeState;
 static lv_obj_t *msgText;
+static lv_obj_t *alertOrb, *alertTitleLbl, *alertTextLbl, *alertHint;
 
 // touch / gesture tracking
 static bool screenOff = false, swallowTouch = false;
@@ -245,6 +246,28 @@ static String sleepLabel() {
   return String(setSleepSec / 60) + " min";
 }
 
+// The line under the orb: the next timer counting down, a job in progress, or the usual hint.
+static String homeHintText(State st) {
+  if (st == NO_WIFI) return "Connecting to Wi-Fi...";
+  time_t now = time(nullptr);
+  String out;
+  xSemaphoreTake(dataLock, portMAX_DELAY);
+  for (auto &a : alarms) {
+    long left = (long)(a.at - now);
+    if (a.kind == "timer" && left > 0 && left < 6 * 3600) {
+      char b[16];
+      if (left >= 3600) snprintf(b, sizeof(b), "%ld:%02ld:%02ld", left / 3600, (left / 60) % 60, left % 60);
+      else snprintf(b, sizeof(b), "%ld:%02ld", left / 60, left % 60);
+      out = a.label + "  \xC2\xB7  " + b;
+      break;
+    }
+  }
+  if (!out.length() && !runningJobs.empty()) out = "Working on " + runningJobs[0] + "\xE2\x80\xA6";
+  xSemaphoreGive(dataLock);
+  if (out.length()) return out;
+  return setMic ? "Hold to talk" : "Microphone is off";
+}
+
 // ---------------- navigation ----------------
 static void enterScreen(Scr s);
 
@@ -287,6 +310,7 @@ static void handleSwipe(int dir) {
     case S_CHARGING: to = S_HOME; break;
     case S_SPEAK:    stopPlayback = true; break;
     case S_MESSAGE:  state = IDLE; to = S_HOME; break;
+    case S_ALERT:    dismissAlert(); to = S_HOME; break;
     default: break;
   }
   if (to != cur) go(to, anim);
@@ -746,6 +770,17 @@ static void buildMessage() {
   mkCentered(s, "Tap to dismiss", &font_inter_13, COL_DIMMER, 400, 200);
 }
 
+static void buildAlert() {
+  lv_obj_t *s = scr[S_ALERT] = newScreen();
+  alertOrb = mkOrb(s, &orb_amber, 120, 130);
+  loopZoom(alertOrb, orbZoom(104), orbZoom(128), 600);
+  alertTitleLbl = mkCentered(s, "", &font_inter_24, COL_TEXT, 210, 320);
+  alertTextLbl = mkCentered(s, "", &font_inter_20, COL_SOFT, 252, 320);
+  lv_label_set_long_mode(alertTextLbl, LV_LABEL_LONG_DOT);
+  lv_obj_set_height(alertTextLbl, 110);
+  alertHint = mkCentered(s, "", &font_inter_13, COL_DIMMER, 392, 260);
+}
+
 static void enterScreen(Scr s) {
   switch (s) {
     case S_QUICK:
@@ -769,6 +804,17 @@ static void enterScreen(Scr s) {
       xSemaphoreTake(dataLock, portMAX_DELAY);
       lv_label_set_text(msgText, errorText.c_str());
       xSemaphoreGive(dataLock);
+      break;
+    }
+    case S_ALERT: {
+      bool job = alertKind == 2;
+      xSemaphoreTake(dataLock, portMAX_DELAY);
+      String title = job ? String("Done: ") + alertTitle : alertTitle;
+      lv_label_set_text(alertTitleLbl, title.c_str());
+      lv_label_set_text(alertTextLbl, alertText.c_str());
+      xSemaphoreGive(dataLock);
+      lv_img_set_src(alertOrb, job ? &orb_blue : &orb_amber);
+      lv_label_set_text(alertHint, job ? "Tap to hear it  \xC2\xB7  swipe to dismiss" : "Tap to dismiss");
       break;
     }
     default: break;
@@ -809,7 +855,7 @@ void uiInit() {
   esp_timer_start_periodic(tickTimer, 2000);
 
   buildHome(); buildListen(); buildThink(); buildSpeak(); buildQuick(); buildSettings();
-  buildWifi(); buildSetup(); buildHistory(); buildDetail(); buildNotes(); buildCharging(); buildMessage(); buildUpdate();
+  buildWifi(); buildSetup(); buildHistory(); buildDetail(); buildNotes(); buildCharging(); buildMessage(); buildUpdate(); buildAlert();
   lv_scr_load(scr[S_HOME]);
   cur = S_HOME;
   lastActivity = millis();
@@ -838,7 +884,11 @@ void uiLoop() {
 
   // BOOT button: push to talk from anywhere
   bool bootDown = digitalRead(BOOT_BTN_PIN) == LOW;
-  if (bootDown && !bootWasDown) { wakeScreen(); startTalk(); }
+  if (bootDown && !bootWasDown) {
+    wakeScreen();
+    if (cur == S_ALERT) { dismissAlert(); go(S_HOME, LV_SCR_LOAD_ANIM_FADE_ON); }
+    else startTalk();
+  }
   if (!bootDown && bootWasDown) stopTalk();
   bootWasDown = bootDown;
 
@@ -849,7 +899,21 @@ void uiLoop() {
     if (cur == S_SPEAK) stopPlayback = true;
     else if (cur == S_MESSAGE) { state = IDLE; go(S_HOME, LV_SCR_LOAD_ANIM_FADE_ON); }
     else if (cur == S_CHARGING) go(S_HOME, LV_SCR_LOAD_ANIM_FADE_ON);
+    else if (cur == S_ALERT) {
+      if (alertKind == 2) { alertRinging = false; alertKind = 0; wantSpeakInbox = true; }   // read it out
+      else { dismissAlert(); go(S_HOME, LV_SCR_LOAD_ANIM_FADE_ON); }
+    }
   }
+
+  // a timer, reminder or finished job: show it once nothing else is going on
+  static uint32_t seenAlert = 0;
+  if (alertEpoch != seenAlert && alertKind && (state == IDLE || state == NO_WIFI) && !pressing && cur != S_SETUP) {
+    seenAlert = alertEpoch;
+    wakeScreen();
+    go(S_ALERT, LV_SCR_LOAD_ANIM_FADE_ON);
+    enterScreen(S_ALERT);
+  }
+  if (cur == S_ALERT && !alertKind && !wantSpeakInbox && state == IDLE) go(S_HOME, LV_SCR_LOAD_ANIM_FADE_ON);
 
   // follow the audio/network task
   State st = state;
@@ -923,7 +987,7 @@ void uiLoop() {
     String net = WiFi.status() != WL_CONNECTED ? String("No Wi-Fi") : awayMode ? String("Away \xC2\xB7 phone") : WiFi.SSID();
     lv_label_set_text(homeStatus, (status + "  \xC2\xB7  " + net).c_str());
     lv_label_set_text(quickStatus, (String(t) + "  \xC2\xB7  " + status).c_str());
-    lv_label_set_text(homeHint, st == NO_WIFI ? "Connecting to Wi-Fi..." : setMic ? "Hold to talk" : "Microphone is off");
+    lv_label_set_text(homeHint, homeHintText(st).c_str());
     if (batteryPct >= 0) {
       lv_arc_set_value(chargeArc, batteryPct);
       lv_label_set_text(chargePct, (String(batteryPct) + "%").c_str());

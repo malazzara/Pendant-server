@@ -43,7 +43,7 @@ npm install -g @anthropic-ai/claude-code >/dev/null
 echo "==> Creating service user and folders"
 id pendant &>/dev/null || useradd --system --home-dir "$DATA_DIR" --create-home --shell /bin/bash pendant
 mkdir -p "$APP_DIR" "$DATA_DIR/voices" "$DATA_DIR/workspace/notes" /etc/pendant
-cp "$SRC_DIR/app.py" "$SRC_DIR/talk.py" "$SRC_DIR/workspace-tools/weather.py" "$APP_DIR/"
+cp "$SRC_DIR/app.py" "$SRC_DIR/talk.py" "$SRC_DIR/events.py" "$SRC_DIR/workspace-tools/weather.py" "$APP_DIR/"
 cp "$SRC_DIR/workspace-CLAUDE.md" "$DATA_DIR/workspace/CLAUDE.md"
 install -m 755 "$SRC_DIR/pendant-login.sh" /usr/local/bin/pendant-login
 install -m 755 "$SRC_DIR/pendant-apikey.sh" /usr/local/bin/pendant-apikey

@@ -21,6 +21,8 @@ from zoneinfo import ZoneInfo
 
 import numpy as np
 
+import events
+
 ANTHROPIC_MODEL = os.environ.get("ANTHROPIC_MODEL", "claude-haiku-5-5")
 OWNER_LOCATION = os.environ.get("OWNER_LOCATION", "Jacksonville, North Carolina")
 OWNER_CITY, _, OWNER_REGION = OWNER_LOCATION.partition(", ")
@@ -46,7 +48,14 @@ spoken aloud and shown on a small round screen.
 - Check the date on every result against today's date (given below). Only call something
   upcoming or current if its date is today or later; if the newest thing you found already
   happened, say so and say when. Include the date when you mention an event. If you can't
-  find anything current, say that plainly rather than offering an old result."""
+  find anything current, say that plainly rather than offering an old result.
+- Timers and reminders: use set_timer for "in N minutes" style requests and set_reminder for a
+  clock time or date (work out the exact local date and time from today's date below). Confirm
+  in a few words, like "Ten minutes, starting now." or "I'll remind you at 3 PM."
+- Bigger jobs: when the owner asks for something that takes real work (research, comparing
+  options, drafting a document, planning, anything that would take more than a quick search),
+  or says "hand it off" or "work on this", call hand_off with a complete task description and
+  reply only "On it. I'll let you know when it's done." The pendant chimes when it's finished."""
 
 TOOLS = [
     {
@@ -67,6 +76,40 @@ TOOLS = [
         "name": "read_notes",
         "description": "Read everything the owner has asked you to remember.",
         "input_schema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "set_timer",
+        "description": "Start a countdown timer on the pendant. It chimes when time is up.",
+        "input_schema": {"type": "object", "required": ["seconds"], "properties": {
+            "seconds": {"type": "number", "description": "Length in seconds (10 minutes = 600)"},
+            "label": {"type": "string", "description": "Short name, e.g. 'Pizza', 'Laundry'"}}},
+    },
+    {
+        "name": "set_reminder",
+        "description": "Remind the owner at a specific local date and time. The pendant chimes and shows the text.",
+        "input_schema": {"type": "object", "required": ["when", "text"], "properties": {
+            "when": {"type": "string", "description": "Local date and time, ISO format, e.g. 2026-12-09T15:30"},
+            "text": {"type": "string", "description": "What to remind them of, a few words"}}},
+    },
+    {
+        "name": "list_alarms",
+        "description": "List the timers and reminders that are set.",
+        "input_schema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "cancel_alarm",
+        "description": "Cancel a timer or reminder by its id or label, or 'all'.",
+        "input_schema": {"type": "object", "required": ["which"], "properties": {
+            "which": {"type": "string"}}},
+    },
+    {
+        "name": "hand_off",
+        "description": "Hand a bigger task to the full Claude agent, which works in the background "
+                       "(web research, reading and writing files) and reports back on the pendant when done. "
+                       "Use for anything that takes more than a quick answer.",
+        "input_schema": {"type": "object", "required": ["task", "title"], "properties": {
+            "task": {"type": "string", "description": "The complete task, with every detail the owner gave"},
+            "title": {"type": "string", "description": "Two to four words, e.g. 'Oven prices', 'Weekend plan'"}}},
     },
 ]
 
@@ -156,6 +199,21 @@ class Talker:
                 for f in sorted(self.notes_dir.glob("*.md")):
                     parts.append(f"## {f.stem}\n{f.read_text(errors='replace').strip()}")
                 return "\n\n".join(parts) or "No notes saved yet."
+            if name == "set_timer":
+                return events.set_timer(args.get("seconds", 60), args.get("label", ""))
+            if name == "set_reminder":
+                return events.set_reminder(args.get("when", ""), args.get("text", ""))
+            if name == "list_alarms":
+                return events.list_alarms()
+            if name == "cancel_alarm":
+                return events.cancel_alarm(args.get("which", ""))
+            if name == "hand_off":
+                now = datetime.now(ZoneInfo(OWNER_TZ))
+                ctx = (f"Right now it is {now.strftime('%A, %B %-d, %Y, %-I:%M %p')}. The owner is in {OWNER_LOCATION}. "
+                       "Save anything worth keeping as a file in the jobs/ folder.")
+                title = (args.get("title") or "Your task").strip()
+                events.start_job(args.get("task", ""), title, self.notes_dir.parent, ctx)
+                return f"Started '{title}' in the background. Tell the owner you're on it."
         except Exception as e:  # tell Claude, let it recover
             return f"Tool error: {e}"
         return f"Unknown tool {name}"
@@ -282,6 +340,25 @@ class Talker:
                 pcm = ulaw_encode(pcm)
             for i in range(0, len(pcm), 8192):
                 out.put(_frame("A", pcm[i:i + 8192]))
+
+    def speak_stream(self, title: str, text: str, codec: str = "pcm"):
+        """Frames for reading out a finished job: T = its title, then S/A per sentence."""
+        out: "queue.Queue[bytes | None]" = queue.Queue()
+        sentences: "queue.Queue[str | None]" = queue.Queue()
+
+        def work():
+            out.put(_frame("T", title.encode()))
+            for s in re.split(r"(?<=[.!?])\s+", text.strip()):
+                if s.strip():
+                    sentences.put(s.strip())
+            sentences.put(None)
+            self._speak_loop(sentences, out, time.time(), codec)
+            out.put(_frame("D"))
+            out.put(None)
+
+        threading.Thread(target=work, daemon=True).start()
+        while (item := out.get()) is not None:
+            yield item
 
     def reset(self):
         self.memory = []

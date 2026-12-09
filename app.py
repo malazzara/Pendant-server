@@ -13,6 +13,10 @@ Endpoints (all but /health need header  Authorization: Bearer <PENDANT_TOKEN>):
   POST /v1/talk                body = WAV -> streamed frames (fast path, Claude API; see talk.py)
   GET  /v1/firmware            -> {"build", "size", "md5"} of the newest firmware build
   GET  /v1/firmware/pendant.bin -> the firmware itself (built by `pendant-update`)
+  GET  /v1/events              -> {"now", "alarms": [...], "inbox": [unread], "jobs": [running]}
+  POST /v1/alarms/<id>/done    -> the pendant rang it (or you dismissed it)
+  POST /v1/inbox/<id>/read     -> mark a finished job's result as seen
+  POST /v1/speak?id=<inbox id> -> the result spoken, as streamed frames (like /v1/talk)
 """
 
 import json
@@ -361,6 +365,46 @@ def reset(authorization: str | None = Header(default=None)):
 def history(limit: int = 30, authorization: str | None = Header(default=None)):
     check_auth(authorization)
     return {"items": read_history(max(1, min(limit, 200)))}
+
+
+@app.get("/v1/events")
+def get_events(authorization: str | None = Header(default=None)):
+    check_auth(authorization)
+    import events
+    inbox = [{"id": i["id"], "title": i["title"], "text": i["text"][:600], "t": i["t"]} for i in events.unread()]
+    return {"now": int(time.time()), "alarms": events.pending_alarms(), "inbox": inbox,
+            "jobs": [j["title"] for j in events.running_jobs()]}
+
+
+@app.post("/v1/alarms/{alarm_id}/done")
+def alarm_done(alarm_id: str, authorization: str | None = Header(default=None)):
+    check_auth(authorization)
+    import events
+    events.alarm_done(alarm_id)
+    return {"ok": True}
+
+
+@app.post("/v1/inbox/{item_id}/read")
+def inbox_read(item_id: str, authorization: str | None = Header(default=None)):
+    check_auth(authorization)
+    import events
+    events.mark_read(item_id)
+    return {"ok": True}
+
+
+@app.post("/v1/speak")
+def speak_item(request: Request, authorization: str | None = Header(default=None)):
+    """Speak an inbox item (a finished background job) as streamed frames."""
+    check_auth(authorization)
+    import events
+    item = events.get_inbox_item(request.query_params.get("id", ""))
+    if not item:
+        raise HTTPException(status_code=404)
+    codec = "ulaw" if request.query_params.get("codec") == "ulaw" else "pcm"
+    events.mark_read(item["id"])
+    return StreamingResponse(get_talker().speak_stream(item["title"], item["text"], codec),
+                             media_type="application/octet-stream",
+                             headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
 
 
 @app.get("/v1/notes")
