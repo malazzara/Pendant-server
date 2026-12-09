@@ -71,6 +71,29 @@ TOOLS = [
 ]
 
 
+# G.711 mu-law: 8-bit audio, half the data of 16-bit PCM. Used when the pendant is on
+# a phone's hotspot (away mode), so answers stream faster and use less cellular data.
+_ULAW_BIAS, _ULAW_CLIP = 0x84, 32635
+
+
+def ulaw_encode(pcm: bytes) -> bytes:
+    import numpy as np
+    x = np.frombuffer(pcm[: len(pcm) // 2 * 2], dtype=np.int16).astype(np.int32)
+    sign = (x < 0).astype(np.int32)
+    x = np.minimum(np.abs(x), _ULAW_CLIP) + _ULAW_BIAS
+    exp = np.clip(np.floor(np.log2(x)).astype(np.int32) - 7, 0, 7)
+    mant = (x >> (exp + 3)) & 0x0F
+    return (~((sign << 7) | (exp << 4) | mant) & 0xFF).astype(np.uint8).tobytes()
+
+
+def ulaw_decode(data: bytes) -> bytes:
+    import numpy as np
+    u = ~np.frombuffer(data, dtype=np.uint8).astype(np.int32) & 0xFF
+    exp, mant = (u >> 4) & 7, u & 0x0F
+    x = (((mant << 3) + _ULAW_BIAS) << exp) - _ULAW_BIAS
+    return np.where(u & 0x80, -x, x).astype(np.int16).tobytes()
+
+
 def _frame(kind: str, payload: bytes = b"") -> bytes:
     n = len(payload)
     return kind.encode() + bytes([n & 0xFF, (n >> 8) & 0xFF, (n >> 16) & 0xFF]) + payload
@@ -143,20 +166,20 @@ class Talker:
                 f"The owner is in {OWNER_LOCATION}; assume that location unless they name another.")
 
     # ---------- the pipeline ----------
-    def stream(self, wav_path: pathlib.Path):
-        """Generator of frames for one spoken question."""
+    def stream(self, wav_path: pathlib.Path, codec: str = "pcm"):
+        """Generator of frames for one spoken question. codec "ulaw" sends 8-bit speech."""
         out: "queue.Queue[bytes | None]" = queue.Queue()
-        threading.Thread(target=self._work, args=(wav_path, out), daemon=True).start()
+        threading.Thread(target=self._work, args=(wav_path, out, codec), daemon=True).start()
         while True:
             item = out.get()
             if item is None:
                 return
             yield item
 
-    def _work(self, wav_path: pathlib.Path, out: "queue.Queue"):
+    def _work(self, wav_path: pathlib.Path, out: "queue.Queue", codec: str = "pcm"):
         t0 = time.time()
         sentences: "queue.Queue[str | None]" = queue.Queue()
-        speaker = threading.Thread(target=self._speak_loop, args=(sentences, out, t0), daemon=True)
+        speaker = threading.Thread(target=self._speak_loop, args=(sentences, out, t0, codec), daemon=True)
         try:
             question = self.transcribe(wav_path)
         except Exception as e:
@@ -239,7 +262,7 @@ class Talker:
         self.memory = self.memory[-2 * MEMORY_TURNS:]
         return answer
 
-    def _speak_loop(self, sentences: "queue.Queue", out: "queue.Queue", t0: float):
+    def _speak_loop(self, sentences: "queue.Queue", out: "queue.Queue", t0: float, codec: str = "pcm"):
         first = True
         while True:
             s = sentences.get()
@@ -255,6 +278,8 @@ class Talker:
             if first:
                 print(f"talk timing: first audio after {time.time() - t0:.1f}s", flush=True)
                 first = False
+            if codec == "ulaw":
+                pcm = ulaw_encode(pcm)
             for i in range(0, len(pcm), 8192):
                 out.put(_frame("A", pcm[i:i + 8192]))
 

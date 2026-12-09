@@ -518,7 +518,8 @@ static lv_obj_t *addSettingRow(lv_obj_t *list, const char *name, const char *val
 }
 
 static void refreshSettings() {
-  lv_label_set_text(setWifiVal, WiFi.status() == WL_CONNECTED ? WiFi.SSID().c_str() : "Not connected");
+  lv_label_set_text(setWifiVal, WiFi.status() != WL_CONNECTED ? "Not connected"
+                                : awayMode ? "Phone (away)" : WiFi.SSID().c_str());
   lv_label_set_text(setSleepVal, sleepLabel().c_str());
   lv_label_set_text(setServerVal, serverOk ? "Connected" : "Not checked");
   static const char *upd[] = { "Check now", "Checking...", "Up to date", "Update now", "Installing...", "Try again" };
@@ -569,7 +570,9 @@ static void refreshWifiList() {
     lv_obj_set_width(name, 210);
     lv_obj_align(name, LV_ALIGN_LEFT_MID, 0, 0);
     bool isOn = n == connected;
-    lv_obj_t *st = mkLabel(r, isOn ? "Connected" : "Saved", &font_inter_13, isOn ? COL_GREEN : COL_DIMMER);
+    bool phone = isPhone(n);
+    const char *tag = isOn ? (phone ? "Connected \xC2\xB7 phone" : "Connected") : (phone ? "Phone" : "Saved");
+    lv_obj_t *st = mkLabel(r, tag, &font_inter_13, isOn ? COL_GREEN : phone ? COL_LINK : COL_DIMMER);
     lv_obj_align(st, LV_ALIGN_RIGHT_MID, 0, 0);
   }
 }
@@ -917,7 +920,7 @@ void uiLoop() {
     }
     String status = batteryPct >= 0 ? String(batteryPct) + "%" + (charging ? " charging" : "") : String("");
     lv_label_set_text(chargeState, charging ? "Charging" : "Charged");
-    String net = WiFi.status() == WL_CONNECTED ? WiFi.SSID() : String("No Wi-Fi");
+    String net = WiFi.status() != WL_CONNECTED ? String("No Wi-Fi") : awayMode ? String("Away \xC2\xB7 phone") : WiFi.SSID();
     lv_label_set_text(homeStatus, (status + "  \xC2\xB7  " + net).c_str());
     lv_label_set_text(quickStatus, (String(t) + "  \xC2\xB7  " + status).c_str());
     lv_label_set_text(homeHint, st == NO_WIFI ? "Connecting to Wi-Fi..." : setMic ? "Hold to talk" : "Microphone is off");

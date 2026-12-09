@@ -100,6 +100,9 @@ def transcribe(wav_path: pathlib.Path) -> str:
 
         if wav_path.suffix == ".pcm":   # raw 16 kHz mono 16-bit, streamed by the pendant
             pcm = wav_path.read_bytes()
+        elif wav_path.suffix == ".ulaw":   # 8-bit mu-law, streamed in away mode
+            from talk import ulaw_decode
+            pcm = ulaw_decode(wav_path.read_bytes())
         else:  # decode with ffmpeg ourselves, so Whisper never needs PyAV
             pcm = subprocess.run(
                 ["ffmpeg", "-loglevel", "error", "-i", str(wav_path), "-f", "s16le", "-ac", "1", "-ar", "16000", "-"],
@@ -376,10 +379,14 @@ async def talk(request: Request, authorization: str | None = Header(default=None
     if len(body) > MAX_AUDIO_BYTES:
         raise HTTPException(status_code=413, detail="audio too long")
     # ?raw=1: the pendant streamed plain 16 kHz mono PCM while you talked
-    suffix = ".pcm" if request.query_params.get("raw") == "1" else ".wav"
+    # ?codec=ulaw: away mode (phone hotspot): 8-bit audio both ways, half the data
+    codec = "ulaw" if request.query_params.get("codec") == "ulaw" else "pcm"
+    suffix = ".wav"
+    if request.query_params.get("raw") == "1":
+        suffix = ".ulaw" if codec == "ulaw" else ".pcm"
     wav_path = AUDIO_DIR / f"in-{uuid.uuid4().hex}{suffix}"
     wav_path.write_bytes(body)
-    return StreamingResponse(talker.stream(wav_path), media_type="application/octet-stream",
+    return StreamingResponse(talker.stream(wav_path, codec), media_type="application/octet-stream",
                              headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
 
 

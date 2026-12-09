@@ -4,6 +4,8 @@
 // send. Swipe down for quick settings, up for history, left for notes, right to
 // go back. The PWR button opens Wi-Fi setup: the pendant becomes a hotspot
 // called "Pendant-Setup"; join it from a phone and pick a network.
+// Away mode: mark your phone's hotspot as "my phone" in setup. The pendant uses saved
+// Wi-Fi when it's around and the phone everywhere else, with 8-bit audio to save data.
 //
 // This file: hardware, audio, networking and Wi-Fi. ui.ino: the screens.
 
@@ -83,6 +85,8 @@ volatile bool historyReady = false, notesReady = false;   // a fetch has finishe
 volatile bool historyFresh = false, notesFresh = false;   // new data for the screen
 volatile bool wantHistory = false, wantNotes = false;
 volatile bool serverOk = false;
+volatile bool awayMode = false;       // connected through the phone's hotspot
+volatile bool talkUlaw = false;       // this question uses 8-bit audio (away mode)
 
 // settings (saved in flash)
 int setVolume = SPEAKER_VOLUME;
@@ -226,6 +230,34 @@ struct BodyReader {
   }
 };
 
+// G.711 mu-law: 8-bit audio at half the data, used in away mode (on the phone's hotspot)
+static inline uint8_t ulawEncode(int16_t v) {
+  int32_t x = v;
+  uint8_t sign = 0;
+  if (x < 0) { x = -x; sign = 0x80; }
+  if (x > 32635) x = 32635;
+  x += 0x84;
+  int exp = 7;
+  for (int32_t m = 0x4000; exp > 0 && !(x & m); m >>= 1) exp--;
+  uint8_t mant = (x >> (exp + 3)) & 0x0F;
+  return ~(sign | (exp << 4) | mant);
+}
+static inline int16_t ulawDecode(uint8_t b) {
+  b = ~b;
+  int exp = (b >> 4) & 7, mant = b & 0x0F;
+  int32_t x = (((mant << 3) + 0x84) << exp) - 0x84;
+  return (b & 0x80) ? -x : x;
+}
+
+void playUlaw(const uint8_t *u, size_t bytes) {   // 8-bit mu-law mono -> both speaker channels
+  static int16_t stereo[1024];
+  for (size_t i = 0; i < bytes; i += 512) {
+    size_t n = min((size_t)512, bytes - i);
+    for (size_t j = 0; j < n; j++) { int16_t v = ulawDecode(u[i + j]); stereo[2 * j] = v; stereo[2 * j + 1] = v; }
+    i2s.write((uint8_t *)stereo, n * 4);
+  }
+}
+
 void playPcm(const uint8_t *pcm, size_t bytes) {   // 16 kHz mono -> both speaker channels
   static int16_t stereo[1024];
   const int16_t *mono = (const int16_t *)pcm;
@@ -340,6 +372,7 @@ void uploaderTask(void *) {   // created once at startup; woken for each questio
 
 void uploadOnce() {
   static int16_t mono[2048];
+  static uint8_t ulaw[2048];
   uint32_t t0 = millis();
   talkClient.setCACert(LE_ROOT_CAS);
   talkClient.setHandshakeTimeout(10);
@@ -352,7 +385,7 @@ void uploadOnce() {
     Serial.printf("Connect failed after %u ms: %s\n", (unsigned)(millis() - t0), uploadError);
   }
   if (ok) {
-    String req = String("POST /v1/talk?raw=1 HTTP/1.1\r\nHost: ") + host +
+    String req = String("POST /v1/talk?raw=1") + (talkUlaw ? "&codec=ulaw" : "") + " HTTP/1.1\r\nHost: " + host +
                  "\r\nAuthorization: Bearer " DEVICE_TOKEN
                  "\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
     ok = writeAll((const uint8_t *)req.c_str(), req.length());
@@ -363,8 +396,13 @@ void uploadOnce() {
     size_t have = recFrames;
     if (have > sent) {
       size_t n = min(have - sent, (size_t)2048);
-      for (size_t i = 0; i < n; i++) mono[i] = recStereo[2 * (sent + i)];   // left microphone
-      ok = writeChunk((const uint8_t *)mono, n * 2);
+      if (talkUlaw) {
+        for (size_t i = 0; i < n; i++) ulaw[i] = ulawEncode(recStereo[2 * (sent + i)]);   // left microphone
+        ok = writeChunk(ulaw, n);
+      } else {
+        for (size_t i = 0; i < n; i++) mono[i] = recStereo[2 * (sent + i)];   // left microphone
+        ok = writeChunk((const uint8_t *)mono, n * 2);
+      }
       sent += n;
       continue;
     }
@@ -393,6 +431,8 @@ bool readLine(String &out, uint32_t timeoutMs) {
 void handleTalk() {
   static int16_t chunk[1024];   // 512 stereo frames = 32 ms
   recFrames = 0; recDone = false; uploadAbort = false; uploadResult = 0;
+  talkUlaw = awayMode;
+  if (talkUlaw) Serial.println("Away mode: 8-bit audio");
   Serial.printf("Free internal memory %u KB (largest block %u KB)\n",
                 (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024),
                 (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) / 1024));
@@ -459,6 +499,7 @@ void handleTalk() {
     talkClient.stop();
     if (!waitForWifi()) { showError("No Wi-Fi. Swipe down to check Wi-Fi."); return; }
     Serial.println("Sending the whole recording instead");
+    talkUlaw = false;   // the fallback always uses full-quality audio
     int16_t *mono = (int16_t *)(wavBuf + 44);
     for (size_t i = 0; i < frames; i++) mono[i] = recStereo[2 * i];
     writeWavHeader(wavBuf, frames * 2);
@@ -518,7 +559,7 @@ void handleTalk() {
     } else if (kind == 'A') {
       if (setQuiet) continue;
       if (!speakerOn) { digitalWrite(PA, HIGH); delay(10); speakerOn = true; }
-      playPcm(payload, n);
+      if (talkUlaw) playUlaw(payload, n); else playPcm(payload, n);
     } else if (kind == 'D') {
       finished = true;
       break;
@@ -623,6 +664,18 @@ int savedCount() { return netPrefs.getInt("n", 0); }
 String savedSsid(int i) { return netPrefs.getString(("s" + String(i)).c_str(), ""); }
 String savedPass(int i) { return netPrefs.getString(("p" + String(i)).c_str(), ""); }
 
+// Away mode: one saved network can be marked as the phone's hotspot. The pendant uses it
+// only when no other saved Wi-Fi is around, and switches back once one is.
+String phoneSsid() { return netPrefs.getString("phone", ""); }
+bool isPhone(const String &ssid) { String p = phoneSsid(); return p.length() && ssid == p; }
+void setPhone(const String &ssid) { netPrefs.putString("phone", ssid); }
+
+String passFor(const String &ssid) {
+  for (int i = 0; i < savedCount(); i++) if (savedSsid(i) == ssid) return savedPass(i);
+  if (defaultNetSet() && ssid == WIFI_SSID) return WIFI_PASS;
+  return "";
+}
+
 std::vector<String> knownNetworks() {
   std::vector<String> v;
   if (defaultNetSet()) v.push_back(WIFI_SSID);
@@ -667,6 +720,7 @@ void saveNetwork(const String &ssid, const String &pass) {
 void forgetNetwork(int idx) {
   int n = savedCount();
   if (idx < 0 || idx >= n) return;
+  if (isPhone(savedSsid(idx))) setPhone("");
   for (int i = idx + 1; i < n; i++) {
     netPrefs.putString(("s" + String(i - 1)).c_str(), savedSsid(i));
     netPrefs.putString(("p" + String(i - 1)).c_str(), savedPass(i));
@@ -692,7 +746,8 @@ body{font-family:-apple-system,system-ui,sans-serif;background:#111;color:#eee;m
 h1{font-size:22px;font-weight:600}h2{font-size:16px;margin-top:28px;color:#aaa;font-weight:500}
 select,input,button{width:100%;box-sizing:border-box;font-size:17px;padding:12px;margin:6px 0;border-radius:10px;border:1px solid #444;background:#1d1d1f;color:#eee}
 button{background:#2f7de1;border:0;font-weight:600}.row{display:flex;justify-content:space-between;align-items:center;padding:10px 0;border-bottom:1px solid #333}
-.row a{color:#f66;text-decoration:none}.note{color:#999;font-size:14px}</style></head><body>)HTML";
+.row a{color:#f66;text-decoration:none}.row i{color:#8ab4ff;font-style:normal}.note{color:#999;font-size:14px}
+.chk{display:flex;align-items:center;gap:10px;margin:10px 0;font-size:16px}.chk input{width:22px;height:22px;margin:0}</style></head><body>)HTML";
 
 void handleRoot() {
   String h = FPSTR(PAGE_HEAD);
@@ -700,13 +755,20 @@ void handleRoot() {
   h += "<select name='ssid'>" + scanOptions + "<option value=''>Other (type it below)</option></select>";
   h += "<input name='other' placeholder='Network name (only if not listed)' autocapitalize='none' autocorrect='off'>";
   h += "<input name='pass' type='password' placeholder='Password (leave blank if none)'>";
+  h += "<label class='chk'><input type='checkbox' name='phone' id='ph' value='1'> This is my phone's hotspot</label>";
+  h += "<p class='note'>Your phone's hotspot is the backup for when you're away from Wi-Fi. "
+       "On iPhone, turn on <b>Maximize Compatibility</b> under Personal Hotspot (the pendant only uses 2.4 GHz).</p>";
   h += "<button type='submit'>Save and connect</button></form>";
+  h += "<script>function g(){var s=document.querySelector('[name=ssid]').value||document.querySelector('[name=other]').value;"
+       "if(/iphone|android|galaxy|pixel|hotspot/i.test(s))document.getElementById('ph').checked=true;}"
+       "document.querySelector('[name=ssid]').onchange=g;document.querySelector('[name=other]').oninput=g;g();</script>";
   h += "<h2>Saved networks</h2>";
   int n = savedCount();
   if (n == 0) h += "<p class='note'>None yet.</p>";
   for (int i = 0; i < n; i++)
-    h += "<div class='row'><span>" + htmlEscape(savedSsid(i)) + "</span><a href='/forget?i=" + String(i) + "'>Forget</a></div>";
-  h += "<p class='note'>The pendant connects to whichever saved network is in range.</p></body></html>";
+    h += "<div class='row'><span>" + htmlEscape(savedSsid(i)) + (isPhone(savedSsid(i)) ? " <i>(phone)</i>" : "") +
+         "</span><a href='/forget?i=" + String(i) + "'>Forget</a></div>";
+  h += "<p class='note'>The pendant uses your saved Wi-Fi when it's in range, and your phone's hotspot everywhere else.</p></body></html>";
   web.send(200, "text/html", h);
 }
 
@@ -716,6 +778,8 @@ void handleSave() {
   ssid.trim();
   if (!ssid.length()) { web.sendHeader("Location", "/"); web.send(302); return; }
   saveNetwork(ssid, web.arg("pass"));
+  if (web.arg("phone") == "1") setPhone(ssid);
+  else if (isPhone(ssid)) setPhone("");
   String h = FPSTR(PAGE_HEAD);
   h += "<h1>Saved</h1><p>The pendant is connecting to <b>" + htmlEscape(ssid) + "</b>. You can close this page and rejoin your usual Wi-Fi.</p></body></html>";
   web.send(200, "text/html", h);
@@ -774,9 +838,54 @@ void stopPortal() {
   Serial.println("Wi-Fi setup closed");
 }
 
+// Score a saved network seen in a scan: any usable saved Wi-Fi beats the phone's hotspot.
+int netScore(const String &ssid, int rssi) {
+  if (isPhone(ssid)) return rssi;
+  return rssi > -80 ? rssi + 100 : rssi;
+}
+
+bool isKnown(const String &ssid, const std::vector<String> &known) {
+  for (auto &k : known) if (k == ssid) return true;
+  return false;
+}
+
+// Pick the best saved network from scan results (or "" if none is in range).
+String bestFromScan(int found, int *rssiOut) {
+  std::vector<String> known = knownNetworks();
+  String best;
+  int bestScore = -10000, bestRssi = -200;
+  for (int i = 0; i < found; i++) {
+    String ss = WiFi.SSID(i);
+    if (!ss.length() || !isKnown(ss, known)) continue;
+    int sc = netScore(ss, WiFi.RSSI(i));
+    if (sc > bestScore) { bestScore = sc; best = ss; bestRssi = WiFi.RSSI(i); }
+  }
+  if (rssiOut) *rssiOut = bestRssi;
+  return best;
+}
+
+bool connectTo(const String &ssid) {
+  String pw = passFor(ssid);
+  Serial.printf("Joining %s%s\n", ssid.c_str(), isPhone(ssid) ? " (phone hotspot)" : "");
+  WiFi.begin(ssid.c_str(), pw.length() ? pw.c_str() : nullptr);
+  for (int i = 0; i < 120 && WiFi.status() != WL_CONNECTED; i++) delay(100);
+  return WiFi.status() == WL_CONNECTED;
+}
+
+bool connectBest() {
+  int found = WiFi.scanNetworks(false, false, false, 120);
+  String best = found > 0 ? bestFromScan(found, nullptr) : String("");
+  WiFi.scanDelete();
+  if (best.length()) return connectTo(best);
+  return wifiMulti.run(10000) == WL_CONNECTED;   // e.g. a hidden network that scans don't show
+}
+
 void wifiTask(void *) {
   int failedRounds = 0;
   bool timeStarted = false;
+  bool scanning = false;
+  uint32_t lastRoamScan = 0;
+  int weakCount = 0;
   for (;;) {
     if (portalOpenRequest) {
       portalOpenRequest = false;
@@ -795,19 +904,60 @@ void wifiTask(void *) {
       continue;
     }
     if (WiFi.status() != WL_CONNECTED) {
+      awayMode = false;
+      scanning = false;
       if (state == IDLE) state = NO_WIFI;
       if (knownNetworks().empty()) { startPortal(); continue; }
-      if (wifiMulti.run(10000) == WL_CONNECTED) {
-        Serial.printf("Wi-Fi connected to %s (%s)\n", WiFi.SSID().c_str(), WiFi.localIP().toString().c_str());
+      if (connectBest()) {
+        awayMode = isPhone(WiFi.SSID());
+        Serial.printf("Wi-Fi connected to %s (%s)%s\n", WiFi.SSID().c_str(), WiFi.localIP().toString().c_str(),
+                      awayMode ? " - away mode" : "");
         failedRounds = 0;
+        weakCount = 0;
+        lastRoamScan = millis();
         if (!timeStarted) { configTzTime(TIMEZONE, "pool.ntp.org", "time.nist.gov"); timeStarted = true; wantUpdateCheck = true; }
         if (state == NO_WIFI) state = IDLE;
       } else if (++failedRounds >= 3 && state == NO_WIFI) {
         startPortal();   // nothing known is in range: offer setup
         failedRounds = 0;
       }
-    } else if (state == NO_WIFI) {
-      state = IDLE;
+    } else {
+      if (state == NO_WIFI) state = IDLE;
+      awayMode = isPhone(WiFi.SSID());
+      bool idle = state == IDLE && !talkHeld;
+
+      // Roaming, only while idle: on the phone, look for saved Wi-Fi every minute;
+      // on Wi-Fi that's fading (walking out the door), look for the phone.
+      if (!scanning && idle && phoneSsid().length()) {
+        if (awayMode) {
+          if (millis() - lastRoamScan > 60000) { WiFi.scanNetworks(true); scanning = true; lastRoamScan = millis(); }
+        } else if (WiFi.RSSI() < -80) {
+          if (++weakCount >= 6 && millis() - lastRoamScan > 15000) {
+            WiFi.scanNetworks(true); scanning = true; lastRoamScan = millis(); weakCount = 0;
+          }
+        } else weakCount = 0;
+      }
+      if (scanning) {
+        int found = WiFi.scanComplete();
+        if (found != WIFI_SCAN_RUNNING) {
+          scanning = false;
+          int rssi = -200;
+          String best = found > 0 ? bestFromScan(found, &rssi) : String("");
+          WiFi.scanDelete();
+          String cur = WiFi.SSID();
+          bool better = best.length() && best != cur &&
+                        (awayMode ? (!isPhone(best) && rssi > -72)          // home Wi-Fi is back
+                                  : (isPhone(best) && rssi > WiFi.RSSI() + 8));  // Wi-Fi fading, phone is stronger
+          if (better && state == IDLE && !talkHeld) {
+            Serial.printf("Switching from %s to %s\n", cur.c_str(), best.c_str());
+            WiFi.disconnect();
+            if (connectTo(best)) {
+              awayMode = isPhone(WiFi.SSID());
+              Serial.printf("Now on %s%s\n", WiFi.SSID().c_str(), awayMode ? " - away mode" : "");
+            }
+          }
+        }
+      }
     }
     delay(500);
   }
@@ -854,6 +1004,7 @@ void setup() {
   }
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);
+  WiFi.setAutoReconnect(false);   // wifiTask picks the network (saved Wi-Fi first, then the phone)
   loadNetworks();
   if (state != SHOW_ERROR) state = NO_WIFI;
 
