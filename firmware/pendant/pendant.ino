@@ -186,7 +186,7 @@ void writeWavHeader(uint8_t *h, uint32_t dataBytes) {
 // After a wireless update the new firmware is on trial: it's kept only once it has reached the
 // server. If it crashes or restarts before that, the pendant goes back to the previous version
 // on its own, so a bad update can't leave it stuck offline.
-bool verifyRollbackLater() { return true; }   // tells the Arduino core we confirm it ourselves
+extern "C" bool verifyRollbackLater() { return true; }   // the core (C code) asks this: we confirm it ourselves
 void confirmFirmware() {
   static bool done = false;
   if (done) return;
