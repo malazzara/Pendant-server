@@ -274,8 +274,9 @@ static void morphTo(int lookIdx) {
     int back = 1 - morphFront;
     lv_img_set_src(morphImg[back], look->img);
     lv_obj_set_style_img_opa(morphImg[back], 0, 0);
-    fadeTo(morphImg[back], 255, morphShown ? 420 : 250);
-    fadeTo(morphImg[morphFront], 0, 420);
+    // short: while both colors show, every frame draws two enlarged orbs (the slow part)
+    fadeTo(morphImg[back], 255, morphShown ? 220 : 180);
+    fadeTo(morphImg[morphFront], 0, 220);
     morphFront = back;
     morphSrc = look->img;
   }
@@ -287,8 +288,8 @@ static void morphTo(int lookIdx) {
   lv_anim_set_var(&a, &morphPosToken);
   lv_anim_set_exec_cb(&a, morphPosExec);
   lv_anim_set_values(&a, 0, 1000);
-  lv_anim_set_time(&a, (fromD == toD && fromCy == toCy) ? 1 : 480);
-  lv_anim_set_path_cb(&a, lv_anim_path_ease_in_out);
+  lv_anim_set_time(&a, (fromD == toD && fromCy == toCy) ? 1 : 260);
+  lv_anim_set_path_cb(&a, lv_anim_path_ease_out);   // moves at once, settles gently: feels responsive
   lv_anim_set_ready_cb(&a, morphDone);
   lv_anim_start(&a);
 }
