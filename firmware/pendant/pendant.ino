@@ -18,6 +18,7 @@
 #include <Preferences.h>
 #include <ArduinoJson.h>
 #include <time.h>
+#include <Update.h>
 #include <vector>
 #include <lvgl.h>
 #include "pin_config.h"   // must come before XPowersLib (defines the PMU chip)
@@ -38,7 +39,12 @@
 #define TIMEZONE "EST5EDT,M3.2.0,M11.1.0"   // US Eastern
 #endif
 
-#define FW_VERSION    "1.0"
+#if __has_include("build_info.h")
+#include "build_info.h"   // written by the build scripts: which code version this is
+#endif
+#ifndef FW_BUILD
+#define FW_BUILD "dev"
+#endif
 
 // ---------------- hardware ----------------
 #define SAMPLE_RATE   16000
@@ -533,11 +539,71 @@ void handleTalk() {
   if (state == SPEAKING) state = IDLE;
 }
 
+// ---------------- wireless updates ----------------
+volatile bool wantUpdateCheck = false, wantUpdateInstall = false;
+volatile int updateState = 0;   // 0 not checked, 1 checking, 2 up to date, 3 available, 4 installing, 5 failed
+volatile int updatePct = 0;
+
+bool fetchFirmwareInfo(String &build, uint32_t &size, String &md5) {
+  WiFiClientSecure client;
+  HTTPClient http;
+  beginRequest(http, client, "/v1/firmware");
+  http.setTimeout(15000);
+  int code = http.GET();
+  String body = code == 200 ? http.getString() : "";
+  http.end();
+  JsonDocument doc;
+  if (code != 200 || deserializeJson(doc, body)) return false;
+  build = (const char *)(doc["build"] | "");
+  size = doc["size"] | 0;
+  md5 = (const char *)(doc["md5"] | "");
+  return true;
+}
+
+void checkUpdate(bool install) {
+  updateState = 1;
+  String build, md5;
+  uint32_t size = 0;
+  if (!waitForWifi() || !fetchFirmwareInfo(build, size, md5)) { updateState = 5; return; }
+  if (!build.length() || build == FW_BUILD || size == 0) { updateState = 2; return; }
+  updateState = 3;
+  Serial.printf("Update available: %s (this is %s)\n", build.c_str(), FW_BUILD);
+  if (!install) return;
+
+  updateState = 4;
+  updatePct = 0;
+  state = UPDATING;
+  WiFiClientSecure client;
+  HTTPClient http;
+  beginRequest(http, client, "/v1/firmware/pendant.bin");
+  http.setTimeout(30000);
+  int code = http.GET();
+  if (code != 200 || !Update.begin(size)) {
+    Serial.printf("Update download failed: %d %s\n", code, Update.errorString());
+    http.end(); updateState = 5; state = IDLE; return;
+  }
+  Update.setMD5(md5.c_str());
+  Update.onProgress([](size_t done, size_t total) { updatePct = total ? (int)(done * 100 / total) : 0; });
+  size_t written = Update.writeStream(*http.getStreamPtr());
+  http.end();
+  if (written == size && Update.end()) {
+    Serial.println("Update installed. Restarting.");
+    delay(800);
+    ESP.restart();
+  }
+  Serial.printf("Update failed: %s\n", Update.errorString());
+  Update.abort();
+  updateState = 5;
+  state = IDLE;
+}
+
 void audioTask(void *) {
   for (;;) {
     if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(200))) handleTalk();
     if (wantHistory) { wantHistory = false; if (waitForWifi()) fetchHistory(); else { historyReady = true; historyFresh = true; } }
     if (wantNotes) { wantNotes = false; if (waitForWifi()) fetchNotes(); else { notesReady = true; notesFresh = true; } }
+    if (wantUpdateInstall) { wantUpdateInstall = false; wantUpdateCheck = false; checkUpdate(true); }
+    if (wantUpdateCheck) { wantUpdateCheck = false; checkUpdate(false); }
   }
 }
 
@@ -734,7 +800,7 @@ void wifiTask(void *) {
       if (wifiMulti.run(10000) == WL_CONNECTED) {
         Serial.printf("Wi-Fi connected to %s (%s)\n", WiFi.SSID().c_str(), WiFi.localIP().toString().c_str());
         failedRounds = 0;
-        if (!timeStarted) { configTzTime(TIMEZONE, "pool.ntp.org", "time.nist.gov"); timeStarted = true; }
+        if (!timeStarted) { configTzTime(TIMEZONE, "pool.ntp.org", "time.nist.gov"); timeStarted = true; wantUpdateCheck = true; }
         if (state == NO_WIFI) state = IDLE;
       } else if (++failedRounds >= 3 && state == NO_WIFI) {
         startPortal();   // nothing known is in range: offer setup
@@ -779,6 +845,13 @@ void setup() {
   if (!recStereo || !wavBuf) showError("Out of memory. Is PSRAM turned on?");
   else if (!initAudio()) showError("The audio chip didn't start.");
 
+  // Keep the Wi-Fi from config.h as a saved network, so wireless updates (which carry
+  // no Wi-Fi password) still connect.
+  if (defaultNetSet()) {
+    bool known = false;
+    for (int i = 0; i < savedCount(); i++) if (savedSsid(i) == WIFI_SSID) known = true;
+    if (!known) saveNetwork(WIFI_SSID, WIFI_PASS);
+  }
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);
   loadNetworks();
@@ -787,7 +860,7 @@ void setup() {
   xTaskCreatePinnedToCore(audioTask, "audio", 16384, nullptr, 5, &audioTaskHandle, 0);
   xTaskCreatePinnedToCore(wifiTask, "wifi", 8192, nullptr, 2, nullptr, 0);
   xTaskCreatePinnedToCore(uploaderTask, "upload", 12288, nullptr, 4, &uploaderHandle, 0);
-  Serial.println("Pendant ready");
+  Serial.printf("Pendant ready (firmware %s)\n", FW_BUILD);
 }
 
 void loop() {

@@ -49,7 +49,8 @@ static lv_obj_t *listenOrb, *ripple1, *ripple2;
 static lv_obj_t *thinkOrb, *thinkSub;
 static lv_obj_t *speakOrb, *speakQ, *speakA, *speakBox;
 static lv_obj_t *quickStatus, *tileBtn[4], *tileIcon[4], *tileLabel[4], *volSlider, *briSlider;
-static lv_obj_t *setWifiVal, *setSleepVal, *setServerVal, *setAboutVal;
+static lv_obj_t *setWifiVal, *setSleepVal, *setServerVal, *setAboutVal, *setSoftwareVal;
+static lv_obj_t *updatePctLabel;
 static lv_obj_t *wifiList;
 static lv_obj_t *histList, *detailWhen, *detailQ, *detailA, *detailBox;
 static lv_obj_t *notesList;
@@ -520,7 +521,9 @@ static void refreshSettings() {
   lv_label_set_text(setWifiVal, WiFi.status() == WL_CONNECTED ? WiFi.SSID().c_str() : "Not connected");
   lv_label_set_text(setSleepVal, sleepLabel().c_str());
   lv_label_set_text(setServerVal, serverOk ? "Connected" : "Not checked");
-  String about = String("v") + FW_VERSION;
+  static const char *upd[] = { "Check now", "Checking...", "Up to date", "Update now", "Installing...", "Try again" };
+  lv_label_set_text(setSoftwareVal, upd[updateState]);
+  String about = String("build ") + FW_BUILD;
   if (WiFi.status() == WL_CONNECTED) about += " · " + WiFi.localIP().toString();
   lv_label_set_text(setAboutVal, about.c_str());
 }
@@ -541,6 +544,12 @@ static void buildSettings() {
     refreshSettings();
   });
   setServerVal = addSettingRow(list, "Server", "", nullptr);
+  setSoftwareVal = addSettingRow(list, "Software", "", [](lv_event_t *) {
+    if (updateState == 3 || updateState == 5) wantUpdateInstall = true;   // available, or retry
+    else if (updateState != 1 && updateState != 4) wantUpdateCheck = true;
+    updateState = 1;
+    refreshSettings();
+  });
   setAboutVal = addSettingRow(list, "About", "", nullptr);
 }
 
@@ -717,6 +726,15 @@ static void buildCharging() {
   chargeState = mkCentered(s, "Charging", &font_inter_15, COL_GREEN, 292, 140);
 }
 
+static void buildUpdate() {
+  lv_obj_t *s = scr[S_UPDATE] = newScreen();
+  lv_obj_t *o = mkOrb(s, &orb_blue, 110, 160);
+  loopZoom(o, orbZoom(100), orbZoom(118), 900);
+  mkCentered(s, "Updating", &font_inter_24, COL_TEXT, 250, 300);
+  updatePctLabel = mkCentered(s, "0%", &font_inter_34, COL_TEXT, 290, 200);
+  mkCentered(s, "It restarts by itself when done.", &font_inter_15, COL_DIM, 346, 300);
+}
+
 static void buildMessage() {
   lv_obj_t *s = scr[S_MESSAGE] = newScreen();
   mkOrb(s, &orb_coral, 64, 110);
@@ -788,7 +806,7 @@ void uiInit() {
   esp_timer_start_periodic(tickTimer, 2000);
 
   buildHome(); buildListen(); buildThink(); buildSpeak(); buildQuick(); buildSettings();
-  buildWifi(); buildSetup(); buildHistory(); buildDetail(); buildNotes(); buildCharging(); buildMessage();
+  buildWifi(); buildSetup(); buildHistory(); buildDetail(); buildNotes(); buildCharging(); buildMessage(); buildUpdate();
   lv_scr_load(scr[S_HOME]);
   cur = S_HOME;
   lastActivity = millis();
@@ -840,9 +858,10 @@ void uiLoop() {
       case SPEAKING: go(S_SPEAK, LV_SCR_LOAD_ANIM_FADE_ON); break;
       case SHOW_ERROR: go(S_MESSAGE, LV_SCR_LOAD_ANIM_FADE_ON); enterScreen(S_MESSAGE); break;
       case WIFI_SETUP: go(S_SETUP, LV_SCR_LOAD_ANIM_FADE_ON); break;
+      case UPDATING: go(S_UPDATE, LV_SCR_LOAD_ANIM_FADE_ON); break;
       case IDLE:
       case NO_WIFI:
-        if (cur == S_LISTEN || cur == S_THINK || cur == S_SPEAK || cur == S_SETUP || cur == S_MESSAGE)
+        if (cur == S_LISTEN || cur == S_THINK || cur == S_SPEAK || cur == S_SETUP || cur == S_MESSAGE || cur == S_UPDATE)
           go(S_HOME, LV_SCR_LOAD_ANIM_FADE_ON);
         break;
       default: break;
@@ -907,6 +926,15 @@ void uiLoop() {
       lv_label_set_text(chargePct, (String(batteryPct) + "%").c_str());
     }
     if (cur == S_CHARGING && !pluggedIn) go(S_HOME, LV_SCR_LOAD_ANIM_FADE_ON);
+    if (cur == S_UPDATE) lv_label_set_text(updatePctLabel, (String(updatePct) + "%").c_str());
+    if (cur == S_SETTINGS) refreshSettings();
+    // overnight: install any new firmware between 3 and 4 AM while plugged in and idle
+    struct tm lt;
+    static int updatedOnDay = -1;
+    if (getLocalTime(&lt, 0) && lt.tm_hour == 3 && lt.tm_yday != updatedOnDay && pluggedIn && st == IDLE) {
+      updatedOnDay = lt.tm_yday;
+      wantUpdateInstall = true;
+    }
   }
 
   // screen sleep (the charging screen stays up while plugged in)

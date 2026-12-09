@@ -1,3 +1,4 @@
 __pycache__/
 *.pyc
 firmware/pendant/config.h
+firmware/pendant/build_info.h

@@ -27,7 +27,9 @@ for i in $(seq 1 120); do
   sleep 5
 done
 apt-get update -q
-apt-get install -y -q python3-venv python3-pip ffmpeg caddy curl openssl ca-certificates
+apt-get install -y -q python3-venv python3-pip ffmpeg caddy curl openssl ca-certificates rsync unattended-upgrades
+# install security patches automatically
+printf 'APT::Periodic::Update-Package-Lists "1";\nAPT::Periodic::Unattended-Upgrade "1";\n' > /etc/apt/apt.conf.d/20auto-upgrades
 
 echo "==> Installing Node.js 22 (needed by Claude Code)"
 if ! node --version 2>/dev/null | grep -qE '^v(2[2-9]|[3-9][0-9])'; then
@@ -45,6 +47,8 @@ cp "$SRC_DIR/app.py" "$SRC_DIR/talk.py" "$SRC_DIR/workspace-tools/weather.py" "$
 cp "$SRC_DIR/workspace-CLAUDE.md" "$DATA_DIR/workspace/CLAUDE.md"
 install -m 755 "$SRC_DIR/pendant-login.sh" /usr/local/bin/pendant-login
 install -m 755 "$SRC_DIR/pendant-apikey.sh" /usr/local/bin/pendant-apikey
+install -m 755 "$SRC_DIR/pendant-newtoken.sh" /usr/local/bin/pendant-newtoken
+install -m 755 "$SRC_DIR/firmware/build-server.sh" /usr/local/bin/pendant-update
 mkdir -p "$DATA_DIR/workspace/tools"
 cp "$SRC_DIR/workspace-tools/"*.py "$DATA_DIR/workspace/tools/"
 chown -R pendant:pendant "$DATA_DIR"
@@ -121,5 +125,6 @@ cat <<EOF
 
  Claude API key (fast voice answers):  sudo pendant-apikey
  Claude plan (optional, for slow deep-work requests):  sudo pendant-login
+ Build firmware for wireless updates:  sudo pendant-update
 ============================================================
 EOF

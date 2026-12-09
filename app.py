@@ -11,6 +11,8 @@ Endpoints (all but /health need header  Authorization: Bearer <PENDANT_TOKEN>):
   GET  /v1/history?limit=N     -> {"items": [{"q", "a", "t"}]} newest first (t = unix time)
   GET  /v1/notes               -> {"items": [{"text", "meta"}]} what Claude saved in notes/
   POST /v1/talk                body = WAV -> streamed frames (fast path, Claude API; see talk.py)
+  GET  /v1/firmware            -> {"build", "size", "md5"} of the newest firmware build
+  GET  /v1/firmware/pendant.bin -> the firmware itself (built by `pendant-update`)
 """
 
 import json
@@ -379,3 +381,24 @@ async def talk(request: Request, authorization: str | None = Header(default=None
     wav_path.write_bytes(body)
     return StreamingResponse(talker.stream(wav_path), media_type="application/octet-stream",
                              headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
+
+
+FIRMWARE_DIR = DATA / "firmware"
+
+
+@app.get("/v1/firmware")
+def firmware_info(authorization: str | None = Header(default=None)):
+    check_auth(authorization)
+    try:
+        return json.loads((FIRMWARE_DIR / "firmware.json").read_text())
+    except FileNotFoundError:
+        return {"build": None}
+
+
+@app.get("/v1/firmware/pendant.bin")
+def firmware_bin(authorization: str | None = Header(default=None)):
+    check_auth(authorization)
+    path = FIRMWARE_DIR / "pendant.bin"
+    if not path.exists():
+        raise HTTPException(status_code=404)
+    return FileResponse(path, media_type="application/octet-stream")

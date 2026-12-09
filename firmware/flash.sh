@@ -33,6 +33,20 @@ if [[ ! -d "$LIBS/ArduinoJson" ]]; then
   cp -R "$HOME/Documents/Arduino/libraries/ArduinoJson" "$LIBS/ArduinoJson"
 fi
 
+CFG="$HERE/pendant/config.h"
+# Take the device token straight from the server, so it never has to be copied by hand.
+HOST=$(grep '^#define SERVER_URL' "$CFG" | sed -E 's|.*https://([^"/]+).*|\1|')
+SSH_HOST="$HOST"
+[[ "$HOST" == *.sslip.io ]] && SSH_HOST=$(echo "${HOST%.sslip.io}" | tr '-' '.')
+if T=$(ssh -o BatchMode=yes -o ConnectTimeout=6 "root@$SSH_HOST" "grep ^PENDANT_TOKEN= /etc/pendant/pendant.env | cut -d= -f2" 2>/dev/null) && [[ ${#T} -ge 20 ]]; then
+  sed -i '' "s|^#define DEVICE_TOKEN.*|#define DEVICE_TOKEN   \"$T\"|" "$CFG"
+  echo "Device token synced from the server."
+else
+  echo "(Couldn't fetch the token from the server; using the one in config.h.)"
+fi
+# Stamp the build with the code version, so wireless updates know what's installed.
+echo "#define FW_BUILD \"$(git -C "$HERE" rev-parse --short HEAD 2>/dev/null || echo dev)\"" > "$HERE/pendant/build_info.h"
+
 PORT=$(ls /dev/cu.usbmodem* 2>/dev/null | head -1 || true)
 [[ -n "$PORT" ]] || { echo "Board not found. Check the USB cable, or do the BOOT-button routine."; exit 1; }
 echo "Board on $PORT"
