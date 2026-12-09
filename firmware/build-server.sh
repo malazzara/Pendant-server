@@ -32,6 +32,8 @@ if [[ -d "$WORK/wsc" ]]; then git -C "$WORK/wsc" pull -q; else
   git clone -q --depth 1 https://github.com/waveshareteam/ESP32-S3-Touch-AMOLED-1.75C.git "$WORK/wsc"; fi
 rsync -a --delete --exclude ArduinoJson "$WORK/wsc/examples/arduino/libraries/" "$WORK/libs/"
 sed -i -e 's/^#define LV_MEM_CUSTOM 0/#define LV_MEM_CUSTOM 1/' \
+  -e 's/^#define LV_DISP_DEF_REFR_PERIOD .*/#define LV_DISP_DEF_REFR_PERIOD 15/' \
+  -e 's/^#define LV_INDEV_DEF_READ_PERIOD .*/#define LV_INDEV_DEF_READ_PERIOD 15/' \
   -e 's/^    #define LV_THEME_DEFAULT_DARK 0/    #define LV_THEME_DEFAULT_DARK 1/' \
   -e 's|#define LV_MEM_CUSTOM_INCLUDE <stdlib.h>|#define LV_MEM_CUSTOM_INCLUDE <esp32-hal-psram.h>|' \
   -e 's/#define LV_MEM_CUSTOM_ALLOC   malloc/#define LV_MEM_CUSTOM_ALLOC   ps_malloc/' \
@@ -51,7 +53,7 @@ sed -e "s|^#define SERVER_URL .*|#define SERVER_URL     \"https://$DOMAIN\"|" \
     -e "s|^#define DEVICE_TOKEN .*|#define DEVICE_TOKEN   \"$TOKEN\"|" \
     "$REPO/firmware/pendant/config.example.h" > "$WORK/sketch/pendant/config.h"
 echo "#define FW_BUILD \"$REV\"" > "$WORK/sketch/pendant/build_info.h"
-arduino-cli compile --fqbn "$FQBN" --libraries "$WORK/libs" --output-dir "$WORK/out" "$WORK/sketch/pendant" | tail -2
+arduino-cli compile --build-property "compiler.optimization_flags=-O2" --fqbn "$FQBN" --libraries "$WORK/libs" --output-dir "$WORK/out" "$WORK/sketch/pendant" | tail -2
 
 BIN="$WORK/out/pendant.ino.bin"
 cp "$BIN" "$OUT/pendant.bin.tmp" && mv "$OUT/pendant.bin.tmp" "$OUT/pendant.bin"

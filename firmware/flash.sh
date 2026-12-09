@@ -22,6 +22,8 @@ mkdir -p "$LIBS"
 rsync -a --delete --exclude ArduinoJson "$WS_LIBS/" "$LIBS/"
 # LVGL keeps its objects in the 8 MB PSRAM, leaving fast internal memory for Wi-Fi and TLS.
 sed -i '' -e 's/^#define LV_MEM_CUSTOM 0/#define LV_MEM_CUSTOM 1/' \
+  -e 's/^#define LV_DISP_DEF_REFR_PERIOD .*/#define LV_DISP_DEF_REFR_PERIOD 15/' \
+  -e 's/^#define LV_INDEV_DEF_READ_PERIOD .*/#define LV_INDEV_DEF_READ_PERIOD 15/' \
   -e 's/^    #define LV_THEME_DEFAULT_DARK 0/    #define LV_THEME_DEFAULT_DARK 1/' \
   -e 's|#define LV_MEM_CUSTOM_INCLUDE <stdlib.h>|#define LV_MEM_CUSTOM_INCLUDE <esp32-hal-psram.h>|' \
   -e 's/#define LV_MEM_CUSTOM_ALLOC   malloc/#define LV_MEM_CUSTOM_ALLOC   ps_malloc/' \
@@ -51,7 +53,7 @@ PORT=$(ls /dev/cu.usbmodem* 2>/dev/null | head -1 || true)
 [[ -n "$PORT" ]] || { echo "Board not found. Check the USB cable, or do the BOOT-button routine."; exit 1; }
 echo "Board on $PORT"
 
-arduino-cli compile --upload -p "$PORT" --fqbn "$FQBN" --libraries "$LIBS" "$HERE/pendant"
+arduino-cli compile --build-property "compiler.optimization_flags=-O2" --upload -p "$PORT" --fqbn "$FQBN" --libraries "$LIBS" "$HERE/pendant"
 
 if [[ "${1:-}" == "log" ]]; then
   sleep 2

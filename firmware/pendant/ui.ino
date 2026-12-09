@@ -117,7 +117,7 @@ static int orbZoom(int diameter) { return diameter * 256 / 140; }   // orb image
 static lv_obj_t *mkOrb(lv_obj_t *p, const lv_img_dsc_t *img, int diameter, int centerY) {
   lv_obj_t *o = lv_img_create(p);
   lv_img_set_src(o, img);
-  lv_img_set_antialias(o, true);
+  lv_img_set_antialias(o, false);   // the orb is a soft glow: smoothing adds cost, not looks
   lv_img_set_zoom(o, orbZoom(diameter));
   lv_obj_align(o, LV_ALIGN_TOP_MID, 0, centerY - 140);
   lv_obj_clear_flag(o, LV_OBJ_FLAG_CLICKABLE);
@@ -260,7 +260,7 @@ static void initMorphOrb() {
   for (int i = 0; i < 2; i++) {
     morphImg[i] = lv_img_create(lv_layer_top());
     lv_img_set_src(morphImg[i], &orb_teal);
-    lv_img_set_antialias(morphImg[i], true);
+    lv_img_set_antialias(morphImg[i], false);
     lv_obj_clear_flag(morphImg[i], LV_OBJ_FLAG_CLICKABLE);
     lv_obj_set_style_img_opa(morphImg[i], 0, 0);
     orbPlace(morphImg[i], morphD, morphCy);
@@ -389,7 +389,7 @@ static void go(Scr s, lv_scr_load_anim_t anim) {
   cur = s;
   enterScreen(s);
   orbForScreen(s);
-  lv_scr_load_anim(scr[s], anim, 220, 0, false);
+  lv_scr_load_anim(scr[s], anim, 180, 0, false);
 }
 
 static void startTalk() {
