@@ -24,6 +24,8 @@
 	<false/>
 	<key>NSCameraUsageDescription</key>
 	<string>Pendant uses the camera to scan the pairing code shown by your server.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Pendant listens while you hold the mic button, so you can talk to it like the pendant.</string>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>remote-notification</string>
