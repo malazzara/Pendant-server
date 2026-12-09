@@ -127,10 +127,12 @@ actor DemoAPI: PendantAPI {
     func registerPush(token: String, sandbox: Bool, name: String) async throws -> Bool { false }
 
     /// Words only (the demo has no voice): a short tone stands in for each spoken sentence.
-    nonisolated func talk(pcm: Data) async throws -> AsyncThrowingStream<TalkFrame, any Error> {
-        let seconds = Double(pcm.count) / 32_000
-        return AsyncThrowingStream { continuation in
+    nonisolated func talk(audio: AsyncStream<Data>) async throws -> AsyncThrowingStream<TalkFrame, any Error> {
+        AsyncThrowingStream { continuation in
             let task = Task {
+                var bytes = 0
+                for await chunk in audio { bytes += chunk.count }
+                let seconds = Double(bytes) / 32_000
                 try? await Task.sleep(for: .seconds(0.8))
                 continuation.yield(.transcript(seconds < 0.4 ? "" : "How much dough do I need for Saturday?"))
                 try? await Task.sleep(for: .seconds(1.2))

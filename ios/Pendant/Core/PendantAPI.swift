@@ -37,8 +37,10 @@ protocol PendantAPI: Sendable {
     func settings() async throws -> [String: SettingValue]
     func updateSettings(_ changes: [String: String]) async throws -> [String: SettingValue]
     func registerPush(token: String, sandbox: Bool, name: String) async throws -> Bool
-    /// Spoken question (16 kHz mono 16-bit PCM) -> the pendant's streamed answer: words and voice.
-    func talk(pcm: Data) async throws -> AsyncThrowingStream<TalkFrame, any Error>
+    /// Spoken question -> the pendant's streamed answer: words and voice. `audio` is 16 kHz mono
+    /// 16-bit PCM, sent while it's still being recorded (instant transcription hears it live);
+    /// the answer starts once `audio` finishes.
+    func talk(audio: AsyncStream<Data>) async throws -> AsyncThrowingStream<TalkFrame, any Error>
 }
 
 struct LiveAPI: PendantAPI {
@@ -155,7 +157,7 @@ struct LiveAPI: PendantAPI {
         return r.pushReady ?? false
     }
 
-    func talk(pcm: Data) async throws -> AsyncThrowingStream<TalkFrame, any Error> {
+    func talk(audio: AsyncStream<Data>) async throws -> AsyncThrowingStream<TalkFrame, any Error> {
         guard var comps = URLComponents(url: pairing.url.appending(path: "v1/talk"), resolvingAgainstBaseURL: false) else {
             throw APIError.badResponse
         }
@@ -165,7 +167,18 @@ struct LiveAPI: PendantAPI {
         req.httpMethod = "POST"
         req.setValue("Bearer \(pairing.token)", forHTTPHeaderField: "Authorization")
         req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
-        req.httpBody = pcm
+        // Chunked upload: what's recorded goes out right away, through a bound stream pair.
+        var input: InputStream?
+        var output: OutputStream?
+        Stream.getBoundStreams(withBufferSize: 64 * 1024, inputStream: &input, outputStream: &output)
+        guard let input, let output else { throw APIError.badResponse }
+        req.httpBodyStream = input
+        let pump = UploadPump(output)
+        Task.detached {
+            pump.open()
+            for await chunk in audio { pump.write(chunk) }
+            pump.close()
+        }
         let bytes: URLSession.AsyncBytes, response: URLResponse
         do {
             (bytes, response) = try await Self.session.bytes(for: req)
@@ -198,4 +211,31 @@ struct LiveAPI: PendantAPI {
             continuation.onTermination = { _ in reader.cancel() }
         }
     }
+}
+
+/// Writes recorded audio into the request's body stream, off the main thread.
+private final class UploadPump: @unchecked Sendable {
+    // Only touched from the one detached task that owns the upload.
+    private let stream: OutputStream
+    private var failed = false
+
+    init(_ stream: OutputStream) { self.stream = stream }
+
+    func open() { stream.open() }
+
+    func write(_ data: Data) {
+        guard !failed else { return }
+        data.withUnsafeBytes { raw in
+            guard var p = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+            var left = raw.count
+            while left > 0 {
+                let n = stream.write(p, maxLength: left)
+                if n <= 0 { failed = true; return }   // the request ended (cancelled or failed)
+                p += n
+                left -= n
+            }
+        }
+    }
+
+    func close() { stream.close() }
 }

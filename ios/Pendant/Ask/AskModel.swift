@@ -66,6 +66,7 @@ final class AskModel {
     private var talkTask: Task<Void, Never>?
     private var listenStarted = Date.distantPast
     private var holding = false   // the finger is still on the mic
+    private var upload: AsyncStream<Data>.Continuation?
 
     /// Mic loudness while listening, 0...1.
     var micLevel: Float { audio?.level ?? 0 }
@@ -88,12 +89,17 @@ final class AskModel {
         let audio = self.audio ?? VoiceAudio(fakeMic: fake)
         self.audio = audio
         guard holding else { return }   // let go while the permission question was up
+        let (stream, upload) = AsyncStream.makeStream(of: Data.self)
         do {
-            try audio.startRecording()
+            try audio.startRecording { upload.yield($0) }
+            self.upload = upload
             listenStarted = .now
             voice = .listening
             Haptics.tap()
+            // Start sending now: the server hears it while you talk, so the answer is quicker.
+            talkTask = Task { await self.talk(audio: stream, app: app) }
         } catch {
+            upload.finish()
             messages.append(ChatMessage(role: .system, text: (error as? LocalizedError)?.errorDescription ?? "The microphone isn't available."))
         }
     }
@@ -101,15 +107,16 @@ final class AskModel {
     func stopListening(app: AppModel) {
         holding = false
         guard voice == .listening, let audio else { return }
-        let pcm = audio.stopRecording()
-        guard Date.now.timeIntervalSince(listenStarted) > 0.35, pcm.count > 16_000 / 2 else {
-            voice = .off
+        let bytes = audio.stopRecording()
+        guard Date.now.timeIntervalSince(listenStarted) > 0.35, bytes > 16_000 / 2 else {
+            interrupt()
             messages.append(ChatMessage(role: .system, text: "Hold the mic while you talk, then let go."))
             return
         }
+        upload?.finish()   // ends the upload; the server answers
+        upload = nil
         voice = .thinking
         Haptics.tap()
-        talkTask = Task { await self.talk(pcm: pcm, app: app) }
     }
 
     private func fakeMicAllowed(_ app: AppModel) -> Bool {
@@ -124,7 +131,9 @@ final class AskModel {
     func interrupt() {
         talkTask?.cancel()
         talkTask = nil
-        if voice == .listening { _ = audio?.stopRecording() }
+        if voice == .listening { audio?.stopRecording() }
+        upload?.finish()
+        upload = nil
         audio?.stopPlayback()
         voice = .off
     }
@@ -135,10 +144,10 @@ final class AskModel {
         audio?.shutDown()
     }
 
-    private func talk(pcm: Data, app: AppModel) async {
+    private func talk(audio stream: AsyncStream<Data>, app: AppModel) async {
         var answerIndex: Int?
         do {
-            for try await frame in try await app.api.talk(pcm: pcm) {
+            for try await frame in try await app.api.talk(audio: stream) {
                 switch frame {
                 case .transcript(let text):
                     let heard = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -169,6 +178,12 @@ final class AskModel {
             voice = .speaking
             audio.whenIdle { [weak self] in self?.finishedSpeaking() }
         } else {
+            if voice == .listening {   // the connection dropped while you were still talking
+                audio?.stopRecording()
+                upload?.finish()
+                upload = nil
+                holding = false
+            }
             voice = .off
         }
     }

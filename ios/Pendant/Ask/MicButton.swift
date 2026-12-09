@@ -7,7 +7,8 @@ struct MicButton: View {
     let press: () -> Void
     let release: () -> Void
     let stop: () -> Void
-    @State private var pressing = false
+    // Resets by itself when the touch ends or the system cancels it, so a press is never lost.
+    @GestureState private var pressing = false
 
     var body: some View {
         Group {
@@ -23,18 +24,7 @@ struct MicButton: View {
                     .foregroundStyle(phase == .listening ? Color(hex: 0xFF6A58) : Color.pAccent)
                     .scaleEffect(pressing ? 1.18 : 1)
                     .animation(.spring(duration: 0.25), value: pressing)
-                    .gesture(
-                        DragGesture(minimumDistance: 0)
-                            .onChanged { _ in
-                                guard !pressing else { return }
-                                pressing = true
-                                press()
-                            }
-                            .onEnded { _ in
-                                pressing = false
-                                release()
-                            }
-                    )
+                    .gesture(DragGesture(minimumDistance: 0).updating($pressing) { _, down, _ in down = true })
                     .accessibilityLabel("Talk")
                     .accessibilityHint("Starts listening. Activate again to send.")
                     .accessibilityAddTraits(.isButton)
@@ -45,5 +35,6 @@ struct MicButton: View {
             }
         }
         .frame(width: 44, height: 44)
+        .onChange(of: pressing) { _, down in down ? press() : release() }
     }
 }

@@ -15,6 +15,7 @@ final class VoiceAudio {
     /// demo pretends to record (silence as long as the hold) to show the rest of the flow.
     private let fakeMic: Bool
     private var fakeStart: Date?
+    private var fakeSend: (@Sendable (Data) -> Void)?
 
     init(fakeMic: Bool = false) { self.fakeMic = fakeMic }
 
@@ -29,9 +30,10 @@ final class VoiceAudio {
 
     // MARK: recording
 
-    func startRecording() throws {
+    /// `onAudio` gets each piece of converted audio as it's recorded, on the audio thread.
+    func startRecording(onAudio: @escaping @Sendable (Data) -> Void) throws {
         stopPlayback()
-        if fakeMic { fakeStart = .now; return }
+        if fakeMic { fakeStart = .now; fakeSend = onAudio; return }
         try activateSession()
         let input = engine.inputNode
         let inFormat = input.outputFormat(forBus: 0)
@@ -39,7 +41,7 @@ final class VoiceAudio {
         guard inFormat.sampleRate > 0, let converter = AVAudioConverter(from: inFormat, to: outFormat) else {
             throw APIError.transport("The microphone isn't available.")
         }
-        let sink = CaptureSink(converter: converter, outFormat: outFormat)
+        let sink = CaptureSink(converter: converter, outFormat: outFormat, onAudio: onAudio)
         self.sink = sink
         input.removeTap(onBus: 0)
         input.installTap(onBus: 0, bufferSize: 1024, format: inFormat) { buffer, _ in sink.append(buffer) }
@@ -47,15 +49,18 @@ final class VoiceAudio {
         if !engine.isRunning { try engine.start() }
     }
 
-    /// Stops the mic and returns what was said, as 16 kHz mono 16-bit PCM.
-    func stopRecording() -> Data {
+    /// Stops the mic. Returns how many bytes of audio were recorded.
+    @discardableResult
+    func stopRecording() -> Int {
         if fakeMic {
-            defer { fakeStart = nil }
-            return Data(count: Int(Date.now.timeIntervalSince(fakeStart ?? .now) * 32_000) / 2 * 2)
+            defer { fakeStart = nil; fakeSend = nil }
+            let silence = Data(count: Int(Date.now.timeIntervalSince(fakeStart ?? .now) * 32_000) / 2 * 2)
+            fakeSend?(silence)
+            return silence.count
         }
         engine.inputNode.removeTap(onBus: 0)
         defer { sink = nil }
-        return sink?.take() ?? Data()
+        return sink?.byteCount ?? 0
     }
 
     /// The mic's current loudness, 0...1, for the listening orb.
@@ -140,11 +145,13 @@ private final class CaptureSink: @unchecked Sendable {
     // The converter is only used from the audio thread's tap; `state` is shared, so it's locked.
     private let converter: AVAudioConverter
     private let outFormat: AVAudioFormat
-    private let state = Mutex((data: Data(), level: Float(0)))
+    private let onAudio: @Sendable (Data) -> Void
+    private let state = Mutex((bytes: 0, level: Float(0)))
 
-    init(converter: AVAudioConverter, outFormat: AVAudioFormat) {
+    init(converter: AVAudioConverter, outFormat: AVAudioFormat, onAudio: @escaping @Sendable (Data) -> Void) {
         self.converter = converter
         self.outFormat = outFormat
+        self.onAudio = onAudio
     }
 
     var level: Float { state.withLock { $0.level } }
@@ -168,10 +175,11 @@ private final class CaptureSink: @unchecked Sendable {
         let chunk = Data(bytes: samples, count: n * 2)
         let level = min(1, Float(peak) / 12_000)
         state.withLock {
-            $0.data.append(chunk)
+            $0.bytes += chunk.count
             $0.level = $0.level * 0.6 + level * 0.4
         }
+        onAudio(chunk)
     }
 
-    func take() -> Data { state.withLock { $0.data } }
+    var byteCount: Int { state.withLock { $0.bytes } }
 }
