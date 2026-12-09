@@ -29,10 +29,13 @@ targets:
         PRODUCT_NAME: Pendant
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         INFOPLIST_KEY_CFBundleDisplayName: Pendant
+    dependencies:
+      - target: PendantWidgets
     entitlements:
       path: Pendant/Pendant.entitlements
       properties:
         aps-environment: development   # Xcode switches this to production when exporting for TestFlight
+        keychain-access-groups: ["$(AppIdentifierPrefix)com.lazzara.pendant.shared"]   # pairing, shared with the widgets
     info:
       path: Pendant/Info.plist
       properties:
@@ -47,6 +50,35 @@ targets:
         NSMicrophoneUsageDescription: Pendant listens while you hold the mic button, so you can talk to it like the pendant.
         NSCameraUsageDescription: Pendant uses the camera to scan the pairing code shown by your server.
         ITSAppUsesNonExemptEncryption: false
+
+  PendantWidgets:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: PendantWidgets
+      # Shared with the app: pairing, server API and the look.
+      - Pendant/Core/Keychain.swift
+      - Pendant/Core/Models.swift
+      - Pendant/Core/PendantAPI.swift
+      - Pendant/Core/TalkFrame.swift
+      - Pendant/Core/Theme.swift
+      - Pendant/Core/OrbView.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.lazzara.pendant.widgets
+        PRODUCT_NAME: PendantWidgets
+    entitlements:
+      path: PendantWidgets/PendantWidgets.entitlements
+      properties:
+        keychain-access-groups: ["$(AppIdentifierPrefix)com.lazzara.pendant.shared"]
+    info:
+      path: PendantWidgets/Info.plist
+      properties:
+        CFBundleDisplayName: Pendant
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
 
 schemes:
   Pendant:

@@ -152,9 +152,16 @@ Closing the connection early interrupts the answer (the server stops right away)
   use NimBLE with small buffers, and be off while a TLS request runs if needed.
 
 ## Later
-- Widgets (lock screen: pendant battery + next timer) and a Live Activity for a running job.
+- A Live Activity for a running hand-off job.
 - Action Button: true hold-to-talk from the lock screen (today the Action Button can run
   "Talk to Pendant", which opens Ask).
+
+## Widgets (done)
+`ios/PendantWidgets/`: one "Pendant" widget for the lock screen (circular: battery gauge, or the
+next timer's countdown when one is running; rectangular; inline) and the home screen (small:
+orb, battery, unread count, next timer). It calls `/v1/status` and `/v1/alarms` itself every
+15 minutes and right after a timer ends. The pairing sits in a Keychain group the app and the
+widget share (`keychain-access-groups`), so the token still never leaves the Keychain.
 
 ## Siri and Shortcuts (done)
 App Shortcuts in `ios/Pendant/Intents/`, no setup needed: "Ask Pendant" (question → answer,
