@@ -2,6 +2,7 @@ import SwiftUI
 
 /// One server setting, drawn by its kind: text, secret, time, or choice.
 struct SettingField: View {
+    @Environment(AppModel.self) private var app
     let key: String
     @Bindable var model: SettingsModel
 
@@ -42,7 +43,7 @@ struct SettingField: View {
                 if pending == "" {
                     Text("Will be removed").foregroundStyle(Color.pAmber)
                 } else if pending != nil {
-                    Text("New value").foregroundStyle(Color.pLink)
+                    Text("Not saved yet").foregroundStyle(Color.pAmber)
                 } else {
                     Label(s.set ? "Connected" : "Not set", systemImage: s.set ? "checkmark.circle.fill" : "circle")
                         .foregroundStyle(s.set ? Color.pGreen : Color.pTertiary)
@@ -58,6 +59,13 @@ struct SettingField: View {
                     Button("Remove", role: .destructive) { model.drafts[key] = "" }
                         .buttonStyle(.borderless)
                         .font(.subheadline)
+                } else if let pending, !pending.isEmpty {
+                    Button(model.saving ? "Saving…" : "Save") {
+                        Task { if await model.save(app: app) { Haptics.success() } else { Haptics.error() } }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .font(.subheadline.weight(.semibold))
+                    .disabled(model.saving)
                 }
             }
         }

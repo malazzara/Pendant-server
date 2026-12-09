@@ -37,20 +37,12 @@ struct SettingsView: View {
             .readableContentMargins()
             .pendantBackground()
             .navigationTitle("Settings")
-            .toolbar {
-                if model.isDirty {
-                    ToolbarItem(placement: .cancellationAction) {
-                        Button("Discard") { model.drafts = [:] }
-                    }
-                    ToolbarItem(placement: .confirmationAction) {
-                        Button(model.saving ? "Saving…" : "Save") {
-                            Task { if await model.save(app: app) { Haptics.success() } else { Haptics.error() } }
-                        }
-                        .fontWeight(.semibold)
-                        .disabled(model.saving)
-                    }
-                }
+            // Unsaved changes: a bar along the bottom, always in view (the top of the screen
+            // scrolls away, and the keyboard covers the rest).
+            .safeAreaInset(edge: .bottom) {
+                if model.isDirty { saveBar }
             }
+            .animation(.snappy, value: model.isDirty)
             .refreshable { await model.load(app: app) }
             .task { await model.load(app: app) }
             .confirmationDialog("Forget this server?", isPresented: $confirmForget, titleVisibility: .visible) {
@@ -62,6 +54,25 @@ struct SettingsView: View {
     }
 
     // MARK: pieces
+
+    private var saveBar: some View {
+        HStack(spacing: 12) {
+            Button("Discard") { model.drafts = [:] }
+                .buttonStyle(.bordered)
+            Button {
+                Task { if await model.save(app: app) { Haptics.success() } else { Haptics.error() } }
+            } label: {
+                Text(model.saving ? "Saving…" : "Save changes").fontWeight(.semibold).frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(model.saving)
+        }
+        .controlSize(.large)
+        .padding(.horizontal, Theme.spacing)
+        .padding(.vertical, 10)
+        .background(.bar)
+        .transition(.move(edge: .bottom).combined(with: .opacity))
+    }
 
     @ViewBuilder private func sectionHeader(_ title: String) -> some View {
         let c = model.status?.connections
