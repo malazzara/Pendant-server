@@ -27,12 +27,14 @@ rsync -a --delete --exclude ArduinoJson "$WS_LIBS/" "$LIBS/"
 # LVGL keeps its objects in the 8 MB PSRAM, leaving fast internal memory for Wi-Fi and TLS.
 sed -i '' -e 's/^#define LV_MEM_CUSTOM 0/#define LV_MEM_CUSTOM 1/' \
   -e 's/^#define LV_DISP_DEF_REFR_PERIOD .*/#define LV_DISP_DEF_REFR_PERIOD 15/' \
+  -e 's/^#define LV_USE_QRCODE 0/#define LV_USE_QRCODE 1/' \
   -e 's/^#define LV_INDEV_DEF_READ_PERIOD .*/#define LV_INDEV_DEF_READ_PERIOD 15/' \
   -e 's/^    #define LV_THEME_DEFAULT_DARK 0/    #define LV_THEME_DEFAULT_DARK 1/' \
   -e 's|#define LV_MEM_CUSTOM_INCLUDE <stdlib.h>|#define LV_MEM_CUSTOM_INCLUDE <esp32-hal-psram.h>|' \
   -e 's/#define LV_MEM_CUSTOM_ALLOC   malloc/#define LV_MEM_CUSTOM_ALLOC   ps_malloc/' \
   -e 's/#define LV_MEM_CUSTOM_REALLOC realloc/#define LV_MEM_CUSTOM_REALLOC ps_realloc/' "$LIBS/lv_conf.h"
 grep -q "LV_MEM_CUSTOM_ALLOC   ps_malloc" "$LIBS/lv_conf.h" || { echo "Couldn't set LVGL to use PSRAM"; exit 1; }
+grep -q "^#define LV_USE_QRCODE 1" "$LIBS/lv_conf.h" || { echo "Couldn't turn on LVGL's QR codes"; exit 1; }
 TEST=""
 if [[ "${PERF:-}" == 1 ]]; then
   sed -i '' -e 's/^#define LV_USE_PERF_MONITOR 0/#define LV_USE_PERF_MONITOR 1/' \

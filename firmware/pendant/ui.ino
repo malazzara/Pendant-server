@@ -74,6 +74,19 @@ static bool charging = false;    // battery is actively charging
 static bool pluggedIn = false;   // USB power present (steady for 3 s)
 
 // ---------------- small helpers ----------------
+// Any direct use of the screen outside LVGL must wait for the last DMA part to finish.
+static void panelBrightness(int v) {
+  lcdDmaWait();
+  panel->setBrightness(v);
+}
+
+// Skip label updates that change nothing (each one re-lays out and redraws the label).
+static void setText(lv_obj_t *l, const char *t) {
+  const char *old = lv_label_get_text(l);
+  if (old && strcmp(old, t) == 0) return;
+  lv_label_set_text(l, t);
+}
+
 static lv_obj_t *newScreen() {
   lv_obj_t *s = lv_obj_create(NULL);
   lv_obj_set_style_bg_color(s, lv_color_black(), 0);
@@ -115,19 +128,35 @@ static void mkPill(lv_obj_t *p, int y) {
   lv_obj_align(o, LV_ALIGN_TOP_MID, 0, y);
 }
 
-static int orbZoom(int diameter) { return diameter * 256 / 140; }   // orb images are 140 px across
+static int orbZoom(int diameter) { return diameter * 256 / 140; }   // the sphere is 140 px across at 1:1
+#define ORB_HALF 124   // the orb images are 248 px square (glow included), centered on the sphere
+
+// LVGL 8.4's lv_img_set_zoom only redraws the new area, so a shrinking orb could leave a faint
+// ring of old glow behind. Redraw the old (larger) area too; growing needs nothing extra.
+static void orbSetZoom(lv_obj_t *o, int zoom) {
+  int was = lv_img_get_zoom(o);
+  if (zoom == was) return;
+  if (zoom < was) {
+    lv_area_t a;
+    lv_obj_get_coords(o, &a);
+    int cx = (a.x1 + a.x2) / 2, cy = (a.y1 + a.y2) / 2, r = ORB_HALF * was / 256 + 2;
+    a.x1 = cx - r; a.x2 = cx + r; a.y1 = cy - r; a.y2 = cy + r;
+    lv_obj_invalidate_area(o, &a);
+  }
+  lv_img_set_zoom(o, zoom);
+}
 
 static lv_obj_t *mkOrb(lv_obj_t *p, const lv_img_dsc_t *img, int diameter, int centerY) {
   lv_obj_t *o = lv_img_create(p);
   lv_img_set_src(o, img);
   lv_img_set_antialias(o, false);   // the orb is a soft glow: smoothing adds cost, not looks
   lv_img_set_zoom(o, orbZoom(diameter));
-  lv_obj_align(o, LV_ALIGN_TOP_MID, 0, centerY - 140);
+  lv_obj_align(o, LV_ALIGN_TOP_MID, 0, centerY - ORB_HALF);
   lv_obj_clear_flag(o, LV_OBJ_FLAG_CLICKABLE);
   return o;
 }
 
-static void zoomExec(void *o, int32_t v) { lv_img_set_zoom((lv_obj_t *)o, v); }
+static void zoomExec(void *o, int32_t v) { orbSetZoom((lv_obj_t *)o, v); }
 
 static void loopZoom(lv_obj_t *o, int z1, int z2, int ms) {
   lv_anim_t a;
@@ -191,8 +220,8 @@ static bool morphMoving = false, morphShown = false;
 static int morphPosToken;                        // the animation's handle
 
 static void orbPlace(lv_obj_t *o, int d, int cy) {
-  lv_img_set_zoom(o, orbZoom(d));
-  lv_obj_align(o, LV_ALIGN_TOP_MID, 0, cy - 140);
+  orbSetZoom(o, orbZoom(d));
+  lv_obj_align(o, LV_ALIGN_TOP_MID, 0, cy - ORB_HALF);
 }
 
 static void opaExec(void *o, int32_t v) { lv_obj_set_style_img_opa((lv_obj_t *)o, (lv_opa_t)v, 0); }
@@ -430,6 +459,7 @@ static void handleSwipe(int dir) {
     case S_NOTES:    if (dir == 4) to = S_HOME; break;
     case S_SETTINGS: if (dir == 4) to = S_QUICK; break;
     case S_WIFI:     if (dir == 4) to = S_SETTINGS; break;
+    case S_PAIR:     if (dir == 4) to = S_SETTINGS; break;
     case S_DETAIL:   if (dir == 4) to = S_HISTORY; break;
     case S_CHARGING: to = S_HOME; break;
     case S_SPEAK:    stopPlayback = true; break;
@@ -444,17 +474,32 @@ static void wakeScreen() {
   if (screenOff) {
     screenOff = false;
     WiFi.setSleep(false);   // full-speed Wi-Fi while you're using it
-    panel->setBrightness(setBrightness * 255 / 100);
+    panelBrightness(setBrightness * 255 / 100);
   }
   lastActivity = millis();
 }
 
 // ---------------- display + touch drivers ----------------
+// Pixels go out by DMA while LVGL draws the next part into the other buffer; the SPI
+// interrupt tells LVGL the buffer is free again (flushDone). If the DMA device couldn't be
+// set up, fall back to the library's blocking transfer.
+static bool lcdDma = false;
+static void flushDone(void *d) { lv_disp_flush_ready((lv_disp_drv_t *)d); }
+
 static void flushCb(lv_disp_drv_t *d, const lv_area_t *a, lv_color_t *px) {
   uint32_t w = a->x2 - a->x1 + 1, h = a->y2 - a->y1 + 1;
-  panel->draw16bitRGBBitmap(a->x1, a->y1, (uint16_t *)&px->full, w, h);
-  lv_disp_flush_ready(d);
+  if (!lcdDma) {
+    panel->draw16bitRGBBitmap(a->x1, a->y1, (uint16_t *)&px->full, w, h);
+    lv_disp_flush_ready(d);
+    return;
+  }
+  lcdDmaWait();
+  panel->startWrite();
+  panel->writeAddrWindow(a->x1, a->y1, w, h);   // window + RAMWR (small, blocking)
+  panel->endWrite();
+  lcdDmaSend((uint16_t *)&px->full, w * h);     // returns at once; flushDone runs when sent
 }
+
 
 static void rounderCb(lv_disp_drv_t *d, lv_area_t *a) {   // the panel wants even-aligned areas
   if (a->x1 % 2) a->x1--;
@@ -580,7 +625,7 @@ static void sliderCb(lv_event_t *e) {
     if (code == LV_EVENT_RELEASED) saveSetting("vol", v);
   } else {
     setBrightness = v;
-    panel->setBrightness(v * 255 / 100);
+    panelBrightness(v * 255 / 100);
     if (code == LV_EVENT_RELEASED) saveSetting("bri", v);
   }
 }
@@ -629,6 +674,25 @@ static void buildQuick() {
   }
   volSlider = mkSlider(s, "Volume", 190, 0, 100, setVolume);
   briSlider = mkSlider(s, "Brightness", 240, 10, 100, setBrightness);
+  // Tap to go back home (swiping up still works too).
+  lv_obj_t *home = mkBox(s);
+  lv_obj_set_size(home, 44, 44);
+  lv_obj_set_style_radius(home, LV_RADIUS_CIRCLE, 0);
+  lv_obj_set_style_bg_color(home, lv_color_hex(COL_TILE), 0);
+  lv_obj_set_style_bg_opa(home, LV_OPA_COVER, 0);
+  lv_obj_set_style_bg_opa(home, LV_OPA_60, LV_STATE_PRESSED);
+  lv_obj_add_flag(home, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_set_ext_click_area(home, 14);
+  lv_obj_align(home, LV_ALIGN_TOP_MID, 0, 318);
+  lv_obj_add_event_cb(home, [](lv_event_t *) { go(S_HOME, LV_SCR_LOAD_ANIM_MOVE_TOP); }, LV_EVENT_CLICKED, nullptr);
+  static lv_point_t chevron[] = { { 0, 8 }, { 8, 0 }, { 16, 8 } };   // "up" chevron
+  lv_obj_t *ch = lv_line_create(home);
+  lv_line_set_points(ch, chevron, 3);
+  lv_obj_set_style_line_width(ch, 3, 0);
+  lv_obj_set_style_line_color(ch, lv_color_hex(COL_TEXT), 0);
+  lv_obj_set_style_line_rounded(ch, true, 0);
+  lv_obj_clear_flag(ch, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_align(ch, LV_ALIGN_CENTER, 0, -2);
   mkPill(s, 432);
 }
 
@@ -661,16 +725,18 @@ static lv_obj_t *addSettingRow(lv_obj_t *list, const char *name, const char *val
 }
 
 static void refreshSettings() {
-  lv_label_set_text(setWifiVal, WiFi.status() != WL_CONNECTED ? "Not connected"
+  setText(setWifiVal, WiFi.status() != WL_CONNECTED ? "Not connected"
                                 : awayMode ? "Phone (away)" : WiFi.SSID().c_str());
-  lv_label_set_text(setSleepVal, sleepLabel().c_str());
-  lv_label_set_text(setServerVal, serverOk ? "Connected" : "Not checked");
+  setText(setSleepVal, sleepLabel().c_str());
+  setText(setServerVal, serverOk ? "Connected" : "Not checked");
   static const char *upd[] = { "Check now", "Checking...", "Up to date", "Update now", "Installing...", "Try again" };
-  lv_label_set_text(setSoftwareVal, upd[updateState]);
+  setText(setSoftwareVal, upd[updateState]);
   String about = String("build ") + FW_BUILD;
   if (WiFi.status() == WL_CONNECTED) about += " · " + WiFi.localIP().toString();
-  lv_label_set_text(setAboutVal, about.c_str());
+  setText(setAboutVal, about.c_str());
 }
+
+static void openPair();
 
 static void buildSettings() {
   lv_obj_t *s = scr[S_SETTINGS] = newScreen();
@@ -694,7 +760,67 @@ static void buildSettings() {
     updateState = 1;
     refreshSettings();
   });
+  addSettingRow(list, "Pair phone", "Show code", [](lv_event_t *) { openPair(); });
   setAboutVal = addSettingRow(list, "About", "", nullptr);
+}
+
+// ---------------- pair phone (QR code) ----------------
+// The code carries the device token, so it exists only while this screen is open (from
+// Settings), and closes itself after a minute or when the screen sleeps.
+static lv_obj_t *pairCard, *pairQr = nullptr;
+static uint32_t pairOpenedAt = 0, pairLeftAt = 0;
+static const uint32_t PAIR_SHOW_MS = 60000;
+
+static void jsonEscapeAppend(String &out, const char *v) {
+  for (const char *c = v; *c; c++) {
+    if (*c == '"' || *c == '\\') { out += '\\'; out += *c; }
+    else if ((unsigned char)*c >= 0x20) out += *c;   // no control characters in a URL or token
+  }
+}
+
+// {"url": "<scheme://host>", "token": "<token>"}, exactly as pendant-connect prints it.
+static String pairPayload() {
+  String url = SERVER_URL;
+  url.trim();
+  int scheme = url.indexOf("://");
+  int slash = url.indexOf('/', scheme >= 0 ? scheme + 3 : 0);
+  if (slash >= 0) url = url.substring(0, slash);   // scheme + host only
+  String tok = DEVICE_TOKEN;
+  tok.trim();
+  String out = "{\"url\": \"";
+  jsonEscapeAppend(out, url.c_str());
+  out += "\", \"token\": \"";
+  jsonEscapeAppend(out, tok.c_str());
+  out += "\"}";
+  return out;
+}
+
+static void closePairQr() {
+  if (pairQr) { lv_obj_del(pairQr); pairQr = nullptr; }
+}
+
+static void openPair() {
+  closePairQr();
+  pairQr = lv_qrcode_create(pairCard, 224, lv_color_black(), lv_color_white());
+  String payload = pairPayload();
+  lv_qrcode_update(pairQr, payload.c_str(), payload.length());
+  payload = "";
+  lv_obj_center(pairQr);
+  pairOpenedAt = millis();
+  go(S_PAIR, LV_SCR_LOAD_ANIM_MOVE_LEFT);
+}
+
+static void buildPair() {
+  lv_obj_t *s = scr[S_PAIR] = newScreen();
+  mkHeader(s, "Pair your phone", [](lv_event_t *) { go(S_SETTINGS, LV_SCR_LOAD_ANIM_MOVE_RIGHT); });
+  pairCard = mkBox(s);   // white rounded square: the quiet zone scanners need
+  lv_obj_set_size(pairCard, 248, 248);
+  lv_obj_set_style_radius(pairCard, 18, 0);
+  lv_obj_set_style_bg_color(pairCard, lv_color_white(), 0);
+  lv_obj_set_style_bg_opa(pairCard, LV_OPA_COVER, 0);
+  lv_obj_clear_flag(pairCard, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_align(pairCard, LV_ALIGN_TOP_MID, 0, 112);
+  mkCentered(s, "In the Pendant app, tap Scan pairing code", &font_inter_15, COL_DIM, 372, 280);
 }
 
 static void refreshWifiList() {
@@ -949,9 +1075,13 @@ void uiInit() {
   Serial.printf("Screen link at %d MHz\n", LCD_SPI_HZ / 1000000);
   panel->fillScreen(0x0000);
   panel->setBrightness(setBrightness * 255 / 100);
+  lcdDma = lcdDmaBegin(LCD_CS, LCD_SPI_HZ, flushDone, &dispDrv);
+  Serial.printf("Screen DMA %s\n", lcdDma ? "on" : "off (blocking transfers)");
 
   lv_init();
-  const uint32_t lines = 32;   // two small buffers in fast memory; everything else lives in PSRAM
+  // Two small buffers in fast DMA memory (2 x 29.8 KB, unchanged): LVGL draws into one while
+  // the other is being sent. Everything else lives in PSRAM.
+  const uint32_t lines = 32;
   lv_color_t *b1 = (lv_color_t *)heap_caps_malloc(LCD_WIDTH * lines * sizeof(lv_color_t), MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
   lv_color_t *b2 = (lv_color_t *)heap_caps_malloc(LCD_WIDTH * lines * sizeof(lv_color_t), MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
   lv_disp_draw_buf_init(&drawBuf, b1, b2, LCD_WIDTH * lines);
@@ -976,7 +1106,7 @@ void uiInit() {
   esp_timer_start_periodic(tickTimer, 2000);
 
   buildHome(); buildListen(); buildThink(); buildSpeak(); buildQuick(); buildSettings();
-  buildWifi(); buildSetup(); buildHistory(); buildDetail(); buildNotes(); buildCharging(); buildMessage(); buildUpdate(); buildAlert();
+  buildWifi(); buildSetup(); buildHistory(); buildDetail(); buildNotes(); buildCharging(); buildMessage(); buildUpdate(); buildAlert(); buildPair();
   lv_scr_load(scr[S_HOME]);
   cur = S_HOME;
   initMorphOrb();
@@ -1086,7 +1216,15 @@ void uiLoop() {
   // the listening orb follows your voice
   if (cur == S_LISTEN) {
     levelSmooth = levelSmooth * 0.7f + micLevel * 0.3f;
-    if (!morphMoving) lv_img_set_zoom(morphImg[morphFront], orbZoom(186 + (int)(levelSmooth * 46)));
+    if (!morphMoving) orbSetZoom(morphImg[morphFront], orbZoom(186 + (int)(levelSmooth * 46)));
+  }
+
+  // pairing code: back to Settings after a minute; free it once its screen is gone
+  if (cur == S_PAIR && millis() - pairOpenedAt > PAIR_SHOW_MS) go(S_SETTINGS, LV_SCR_LOAD_ANIM_MOVE_RIGHT);
+  if (cur == S_PAIR) pairLeftAt = 0;
+  else if (pairQr) {
+    if (!pairLeftAt) pairLeftAt = now;
+    if (screenOff || now - pairLeftAt > 400) { closePairQr(); pairLeftAt = 0; }   // after the slide-out
   }
 
   // once a second: clock, battery, status text
@@ -1095,9 +1233,9 @@ void uiLoop() {
     char t[16], d[40];
     timeText(t, sizeof(t));
     dateText(d, sizeof(d));
-    lv_label_set_text(homeTime, t);
-    lv_label_set_text(homeDate, d);
-    lv_label_set_text(chargeTime, t);
+    setText(homeTime, t);
+    setText(homeDate, d);
+    setText(chargeTime, t);
     if (pmuOk) {
       batteryPct = pmu.getBatteryPercent();
       charging = pmu.isCharging();
@@ -1107,17 +1245,17 @@ void uiLoop() {
       else vbusCount = 0;
     }
     String status = batteryPct >= 0 ? String(batteryPct) + "%" + (charging ? " charging" : "") : String("");
-    lv_label_set_text(chargeState, charging ? "Charging" : "Charged");
+    setText(chargeState, charging ? "Charging" : "Charged");
     String net = WiFi.status() != WL_CONNECTED ? String("No Wi-Fi") : awayMode ? String("Away \xC2\xB7 phone") : WiFi.SSID();
-    lv_label_set_text(homeStatus, (status + "  \xC2\xB7  " + net).c_str());
-    lv_label_set_text(quickStatus, (String(t) + "  \xC2\xB7  " + status).c_str());
-    lv_label_set_text(homeHint, homeHintText(st).c_str());
+    setText(homeStatus, (status + "  \xC2\xB7  " + net).c_str());
+    setText(quickStatus, (String(t) + "  \xC2\xB7  " + status).c_str());
+    setText(homeHint, homeHintText(st).c_str());
     if (batteryPct >= 0) {
       lv_arc_set_value(chargeArc, batteryPct);
-      lv_label_set_text(chargePct, (String(batteryPct) + "%").c_str());
+      setText(chargePct, (String(batteryPct) + "%").c_str());
     }
     if (cur == S_CHARGING && !pluggedIn) go(S_HOME, LV_SCR_LOAD_ANIM_FADE_ON);
-    if (cur == S_UPDATE) lv_label_set_text(updatePctLabel, (String(updatePct) + "%").c_str());
+    if (cur == S_UPDATE) setText(updatePctLabel, (String(updatePct) + "%").c_str());
     if (cur == S_SETTINGS) refreshSettings();
     // overnight: install any new firmware between 3 and 4 AM while plugged in and idle
     struct tm lt;
@@ -1141,7 +1279,7 @@ void uiLoop() {
     } else if (!pluggedIn || alertKind) {
       screenOff = true;
       alertRinging = false;
-      panel->setBrightness(0);
+      panelBrightness(0);
       WiFi.setSleep(true);    // let the radio doze between beacons: a big battery saver
       // an unanswered alert stays put, so it's there when you wake the screen
       if (cur != S_HOME && !(cur == S_ALERT && alertKind)) { cur = S_HOME; lv_scr_load(scr[S_HOME]); orbForScreen(S_HOME); }

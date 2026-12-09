@@ -32,6 +32,7 @@
 #include "es7210.h"
 #include "certs.h"
 #include "pendant_types.h"
+#include "lcd_dma.h"
 #if __has_include("config.h")
 #include "config.h"
 #else
@@ -59,7 +60,9 @@
 #define MAX_REC_SEC   30
 #define MIN_REC_MS    400
 
-Arduino_DataBus *bus = new Arduino_ESP32QSPI(LCD_CS, LCD_SCLK, LCD_SDIO0, LCD_SDIO1, LCD_SDIO2, LCD_SDIO3);
+// Shared-bus mode: the library takes the bus only while it sends a command, so the pixel
+// stream can go out by DMA on our own device on the same bus (lcd_dma.cpp, ui.ino flushCb).
+Arduino_DataBus *bus = new Arduino_ESP32QSPI(LCD_CS, LCD_SCLK, LCD_SDIO0, LCD_SDIO1, LCD_SDIO2, LCD_SDIO3, true);
 Arduino_CO5300 *panel = new Arduino_CO5300(bus, LCD_RESET, 0, LCD_WIDTH, LCD_HEIGHT, 6, 0, 0, 0);
 TouchDrvCST92xx touch;
 XPowersPMU pmu;

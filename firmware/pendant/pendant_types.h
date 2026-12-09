@@ -5,7 +5,7 @@
 #include <time.h>
 
 enum State { BOOTING, NO_WIFI, IDLE, LISTENING, THINKING, SPEAKING, SHOW_ERROR, WIFI_SETUP, UPDATING };
-enum Scr { S_HOME, S_LISTEN, S_THINK, S_SPEAK, S_QUICK, S_SETTINGS, S_WIFI, S_SETUP, S_HISTORY, S_DETAIL, S_NOTES, S_CHARGING, S_MESSAGE, S_UPDATE, S_ALERT, S_COUNT };
+enum Scr { S_HOME, S_LISTEN, S_THINK, S_SPEAK, S_QUICK, S_SETTINGS, S_WIFI, S_SETUP, S_HISTORY, S_DETAIL, S_NOTES, S_CHARGING, S_MESSAGE, S_UPDATE, S_ALERT, S_PAIR, S_COUNT };
 struct HistoryItem { String q, a; time_t t; };
 struct NoteItem { String text, meta; };
 struct AlarmItem { String id, label, kind; time_t at; };   // timers and reminders (rung by the pendant's clock)
