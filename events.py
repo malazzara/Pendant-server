@@ -120,10 +120,13 @@ def pending_alarms() -> list:
 
 
 # ---------- inbox ----------
-def add_inbox(title: str, text: str) -> dict:
-    item = {"id": _short_id(), "title": title.strip()[:60], "text": text.strip(), "t": int(time.time()), "read": False}
+def add_inbox(title: str, text: str, kind: str = "job") -> dict:
+    item = {"id": _short_id(), "title": title.strip()[:60], "text": text.strip(), "t": int(time.time()),
+            "read": False, "kind": kind}
     with _lock:
         items = _load(INBOX_FILE)
+        if kind == "briefing":   # only the newest briefing matters
+            items = [i for i in items if i.get("kind") != "briefing" or i.get("read")]
         items.append(item)
         _save(INBOX_FILE, items[-50:])
     return item
@@ -144,6 +147,45 @@ def unread() -> list:
 
 def get_inbox_item(item_id: str) -> dict | None:
     return next((i for i in _load(INBOX_FILE) if i["id"] == item_id), None)
+
+
+def finished_titles(since: float) -> list[str]:
+    return [i["title"] for i in _load(INBOX_FILE) if i.get("kind", "job") == "job" and i["t"] >= since]
+
+
+# ---------- the morning briefing ----------
+# At BRIEFING_TIME (24-hour local, e.g. 07:00; "off" to disable) a "Good morning" item lands
+# in the inbox. The pendant chimes once; tap it and the briefing is written right then.
+BRIEFING_FILE = DATA / "briefing.json"
+
+
+def briefing_time() -> tuple[int, int] | None:
+    t = os.environ.get("BRIEFING_TIME", "07:00").strip().lower()
+    if t in ("", "off", "none", "no"):
+        return None
+    h, _, m = t.partition(":")
+    return int(h), int(m or 0)
+
+
+def briefing_scheduler() -> None:
+    while True:
+        try:
+            bt = briefing_time()
+            now = datetime.now(ZoneInfo(OWNER_TZ))
+            if bt:
+                due = now.replace(hour=bt[0], minute=bt[1], second=0, microsecond=0)
+                try:
+                    last = json.loads(BRIEFING_FILE.read_text()).get("day")
+                except (FileNotFoundError, json.JSONDecodeError):
+                    last = None
+                today = now.date().isoformat()
+                if last != today and due <= now < due.replace(hour=min(23, bt[0] + 3)):
+                    BRIEFING_FILE.write_text(json.dumps({"day": today}))
+                    add_inbox("Good morning", "Tap to hear your briefing.", kind="briefing")
+                    print("briefing: ready", flush=True)
+        except Exception as e:
+            print(f"briefing scheduler: {e!r}", flush=True)
+        time.sleep(30)
 
 
 # ---------- background jobs (the full Claude Code agent, on your Claude plan) ----------

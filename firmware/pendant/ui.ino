@@ -919,13 +919,14 @@ static void enterScreen(Scr s) {
       break;
     }
     case S_ALERT: {
-      bool job = alertKind == 2;
+      bool brief = alertKind == 3;
+      bool job = alertKind == 2 || brief;   // both are read out when you tap
       xSemaphoreTake(dataLock, portMAX_DELAY);
-      String title = job ? String("Done: ") + alertTitle : alertTitle;
+      String title = alertKind == 2 ? String("Done: ") + alertTitle : alertTitle;
       lv_label_set_text(alertTitleLbl, title.c_str());
       lv_label_set_text(alertTextLbl, alertText.c_str());
       xSemaphoreGive(dataLock);
-      lv_img_set_src(alertOrb, job ? &orb_blue : &orb_amber);
+      lv_img_set_src(alertOrb, brief ? &orb_teal : job ? &orb_blue : &orb_amber);
       lv_label_set_text(alertHint, job ? "Tap to hear it  \xC2\xB7  swipe to dismiss" : "Tap to dismiss");
       break;
     }
@@ -1014,7 +1015,7 @@ void uiLoop() {
     else if (cur == S_MESSAGE) { state = IDLE; go(S_HOME, LV_SCR_LOAD_ANIM_FADE_ON); }
     else if (cur == S_CHARGING) go(S_HOME, LV_SCR_LOAD_ANIM_FADE_ON);
     else if (cur == S_ALERT) {
-      if (alertKind == 2) { alertRinging = false; alertKind = 0; wantSpeakInbox = true; }   // read it out
+      if (alertKind >= 2) { alertRinging = false; alertKind = 0; wantSpeakInbox = true; }   // read it out
       else { dismissAlert(); go(S_HOME, LV_SCR_LOAD_ANIM_FADE_ON); }
     }
   }

@@ -145,6 +145,17 @@ EOF
   if [[ -n "$key" ]]; then echo "Instant transcription on."; else echo "Back to built-in transcription."; fi
 }
 
+briefing() {
+  local cur; cur=$(getvar BRIEFING_TIME); cur=${cur:-07:00}
+  echo
+  echo "MORNING BRIEFING: the pendant chimes once at this time; tap it to hear your day."
+  read -rp "Time, 24-hour like 06:30 (or \"off\") [$cur]: " t; t=$(clean "${t:-$cur}")
+  if [[ "$t" != off && ! "$t" =~ ^[0-2]?[0-9]:[0-5][0-9]$ ]]; then echo "Use a time like 06:30, or off."; return; fi
+  setvar BRIEFING_TIME "$t"
+  restart
+  echo "Briefing: $t"
+}
+
 show() {
   echo; echo "Connected now:"
   api /v1/connections | python3 -c "
@@ -159,13 +170,14 @@ if q: print('  QuickBooks:', ', '.join(q))"
 }
 
 case "${1:-}" in
-  calendar) calendar ;; email) mail ;; voice) voice ;; transcription) transcribe ;; quickbooks) quickbooks ;; status) show ;;
+  calendar) calendar ;; email) mail ;; voice) voice ;; transcription) transcribe ;; briefing) briefing ;; quickbooks) quickbooks ;; status) show ;;
   *)
     show
     echo
     echo "What do you want to connect?"
-    echo "  1) Calendar   2) Email   3) Premium voice   4) Instant transcription   5) Quit"
-    read -rp "Choose 1-5: " c
-    case "$c" in 1) calendar ;; 2) mail ;; 3) voice ;; 4) transcribe ;; *) exit 0 ;; esac
+    echo "  1) Calendar   2) Email   3) Premium voice   4) Instant transcription"
+    echo "  5) Morning briefing time   6) Quit"
+    read -rp "Choose 1-6: " c
+    case "$c" in 1) calendar ;; 2) mail ;; 3) voice ;; 4) transcribe ;; 5) briefing ;; *) exit 0 ;; esac
     show ;;
 esac

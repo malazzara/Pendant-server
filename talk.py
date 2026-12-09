@@ -109,6 +109,13 @@ TOOLS = [
             "which": {"type": "string"}}},
     },
     {
+        "name": "daily_briefing",
+        "description": "Everything for a rundown of the owner's day: weather, calendar, unread email, timers "
+                       "and reminders, finished background tasks. Use for 'what's my day look like', "
+                       "'morning briefing', 'catch me up'.",
+        "input_schema": {"type": "object", "properties": {}},
+    },
+    {
         "name": "hand_off",
         "description": "Hand a bigger task to the full Claude agent, which works in the background "
                        "(web research, reading and writing files) and reports back on the pendant when done. "
@@ -234,6 +241,8 @@ class Talker:
             if name == "quickbooks_report":
                 return integrations.quickbooks_report(args.get("report", ""), args.get("start", ""),
                                                       args.get("end", ""), args.get("company", ""))
+            if name == "daily_briefing":
+                return self.gather_briefing()
             if name == "set_timer":
                 return events.set_timer(args.get("seconds", 60), args.get("label", ""))
             if name == "set_reminder":
@@ -441,6 +450,41 @@ class Talker:
         threading.Thread(target=work, daemon=True).start()
         while (item := out.get()) is not None:
             yield item
+
+    # ---------- the morning briefing ----------
+    def gather_briefing(self) -> str:
+        """Collect what the briefing talks about (each part is skipped if it isn't connected)."""
+        from weather import forecast
+        now = datetime.now(ZoneInfo(OWNER_TZ))
+        parts = [f"Today is {now.strftime('%A, %B %-d')}, {now.strftime('%-I:%M %p')}."]
+        for label, fn in [
+            ("WEATHER", lambda: forecast(OWNER_LATLON, periods=3)),
+            ("CALENDAR TODAY", lambda: integrations.calendar_events("", 1) if integrations.calendar_enabled() else None),
+            ("UNREAD EMAIL", lambda: integrations.email_inbox(count=12) if integrations.email_enabled() else None),
+            ("TIMERS AND REMINDERS", lambda: events.list_alarms()),
+            ("FINISHED OVERNIGHT", lambda: ", ".join(events.finished_titles(time.time() - 16 * 3600)) or None),
+        ]:
+            try:
+                v = fn()
+                if v:
+                    parts.append(f"{label}:\n{v}")
+            except Exception as e:
+                parts.append(f"{label}: unavailable ({e.__class__.__name__})")
+        return "\n\n".join(parts)
+
+    def briefing_text(self) -> str:
+        data = self.gather_briefing()
+        msg = self.client.messages.create(
+            model=ANTHROPIC_MODEL, max_tokens=600, system=self.system_prompt(),
+            messages=[{"role": "user", "content":
+                "Give me my morning briefing, spoken, about 45 seconds. Open with a short good morning and "
+                "today's weather in one or two sentences (high, low, rain chances). Then today's calendar, "
+                "then only the emails that look important or need a reply (who and what, skip newsletters "
+                "and promotions), then reminders and anything that finished overnight. Skip any section "
+                "with nothing in it, don't mention what isn't connected, and end there.\n\n" + data}])
+        text = "".join(b.text for b in msg.content if b.type == "text").strip()
+        self.log_exchange("Morning briefing", text)
+        return text
 
     def reset(self):
         self.memory = []

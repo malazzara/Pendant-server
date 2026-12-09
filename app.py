@@ -79,6 +79,8 @@ app = FastAPI(title="Pendant server")
 def _start_warm_up() -> None:
     if not FAKE_MODE:
         threading.Thread(target=warm_up, daemon=True).start()
+        import events
+        threading.Thread(target=events.briefing_scheduler, daemon=True).start()
 _claude_lock = threading.Lock()
 _whisper = None
 _whisper_lock = threading.Lock()
@@ -371,7 +373,8 @@ def history(limit: int = 30, authorization: str | None = Header(default=None)):
 def get_events(authorization: str | None = Header(default=None)):
     check_auth(authorization)
     import events
-    inbox = [{"id": i["id"], "title": i["title"], "text": i["text"][:600], "t": i["t"]} for i in events.unread()]
+    inbox = [{"id": i["id"], "title": i["title"], "text": i["text"][:600], "t": i["t"], "kind": i.get("kind", "job")}
+             for i in events.unread()]
     return {"now": int(time.time()), "alarms": events.pending_alarms(), "inbox": inbox,
             "jobs": [j["title"] for j in events.running_jobs()]}
 
@@ -402,7 +405,15 @@ def speak_item(request: Request, authorization: str | None = Header(default=None
         raise HTTPException(status_code=404)
     codec = "ulaw" if request.query_params.get("codec") == "ulaw" else "pcm"
     events.mark_read(item["id"])
-    return StreamingResponse(get_talker().speak_stream(item["title"], item["text"], codec),
+    talker = get_talker()
+    text = item["text"]
+    if item.get("kind") == "briefing":   # written now, so it's current
+        try:
+            text = talker.briefing_text()
+        except Exception as e:
+            print(f"briefing failed: {e!r}", flush=True)
+            text = "Sorry, I couldn't put your briefing together. Try asking me what your day looks like."
+    return StreamingResponse(talker.speak_stream(item["title"], text, codec),
                              media_type="application/octet-stream",
                              headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
 

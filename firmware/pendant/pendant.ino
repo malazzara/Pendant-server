@@ -93,7 +93,7 @@ std::vector<AlarmItem> alarms;          // guarded by dataLock
 std::vector<String> runningJobs;        // titles, guarded by dataLock
 std::vector<String> firedIds, seenInbox, pendingAcks, pendingReads;
 volatile bool wantEvents = false;
-volatile int alertKind = 0;             // 0 none, 1 timer/reminder, 2 job finished
+volatile int alertKind = 0;             // 0 none, 1 timer/reminder, 2 job finished, 3 morning briefing
 volatile bool alertRinging = false;
 volatile uint32_t alertEpoch = 0;       // bumps when a new alert should show
 String alertTitle, alertText, alertId;  // guarded by dataLock
@@ -650,7 +650,7 @@ void raiseAlert(int kind, const String &id, const String &title, const String &t
 }
 
 void dismissAlert() {   // called by the screen
-  if (alertKind == 2) { xSemaphoreTake(dataLock, portMAX_DELAY); pendingReads.push_back(alertId); xSemaphoreGive(dataLock); }
+  if (alertKind >= 2) { xSemaphoreTake(dataLock, portMAX_DELAY); pendingReads.push_back(alertId); xSemaphoreGive(dataLock); }
   alertRinging = false;
   alertKind = 0;
 }
@@ -682,7 +682,8 @@ void fetchEvents() {
     if (contains(seenInbox, id) || alertKind) continue;
     seenInbox.push_back(id);
     if (seenInbox.size() > 40) seenInbox.erase(seenInbox.begin());
-    raiseAlert(2, id, String((const char *)(it["title"] | "Done")), String((const char *)(it["text"] | "")));
+    bool brief = String((const char *)(it["kind"] | "job")) == "briefing";
+    raiseAlert(brief ? 3 : 2, id, String((const char *)(it["title"] | "Done")), String((const char *)(it["text"] | "")));
     break;   // one at a time
   }
 }
@@ -824,7 +825,11 @@ void audioTask(void *) {
     if (alertEpoch != lastEpoch) { lastEpoch = alertEpoch; ringStart = millis(); lastChime = 0; }
     if (alertRinging && state == IDLE && millis() - lastChime > 3000) {
       if (millis() - ringStart > 60000) alertRinging = false;
-      else { playChime(); lastChime = millis(); }
+      else {
+        playChime();
+        lastChime = millis();
+        if (alertKind == 3) alertRinging = false;   // the morning briefing chimes just once
+      }
     }
     // check for new timers and finished jobs: right after a question, every 30 s while a
     // background job is running, otherwise every 10 minutes (each check briefly uses the network)
