@@ -19,6 +19,7 @@
 #include "mbedtls/gcm.h"
 #include "mbedtls/md.h"
 #include "esp_random.h"
+#include "freertos/idf_additions.h"
 
 #define SVC_UUID "7a3c0001-5e8b-4e0c-9d3b-2f1a6c4d8e10"
 #define RX_UUID  "7a3c0002-5e8b-4e0c-9d3b-2f1a6c4d8e10"   // the phone writes here
@@ -211,6 +212,14 @@ class ServerCallbacks : public BLEServerCallbacks {
   void onMtuChanged(BLEServer *s, ble_gap_conn_desc *desc, uint16_t m) override { mtu = m; }
 };
 
+// Why the last connection ended (NimBLE reason code), reported from the ble task.
+static volatile int lastDropReason = 0;
+static struct ble_gap_event_listener gapListener;
+static int gapEvent(struct ble_gap_event *e, void *) {
+  if (e->type == BLE_GAP_EVENT_DISCONNECT) lastDropReason = e->disconnect.reason ? e->disconnect.reason : -1;
+  return 0;
+}
+
 // ---------- the handshake (ble task) ----------
 static void handshake(const uint8_t *m, size_t n) {
   if (n == 17 && m[0] == 'h') {   // phone: hello + its random number. (Also on a live link: start over.)
@@ -269,6 +278,12 @@ static void bleTask(void *) {
     // so it can't hold the pendant's only connection
     if (connHandle != BLE_HS_CONN_HANDLE_NONE && linkState != L_LINKED && millis() - connectedAt > HANDSHAKE_MS)
       requestDrop("no handshake: letting go");
+    if (lastDropReason) {
+      int r = lastDropReason;
+      lastDropReason = 0;
+      // 0x213 = the phone hung up, 0x208 = signal lost (supervision timeout), 0x216 = we hung up
+      Serial.printf("Bluetooth: disconnected (reason 0x%x)\n", r);
+    }
     if (dropRequested) {
       dropRequested = false;
       if (dropWhy) Serial.printf("Bluetooth: %s\n", dropWhy);
@@ -306,8 +321,9 @@ void bleInit(const char *token, const char *fwBuild) {
   adv->setMinInterval(800);    // 0.5-1 s between adverts: the phone finds us within a second or two
   adv->setMaxInterval(1600);
   BLEDevice::startAdvertising();
+  ble_gap_event_listener_register(&gapListener, gapEvent, nullptr);
   ready = true;
-  xTaskCreatePinnedToCore(bleTask, "ble", 6144, nullptr, 4, nullptr, 0);
+  xTaskCreatePinnedToCoreWithCaps(bleTask, "ble", 6144, nullptr, 4, nullptr, 0, MALLOC_CAP_SPIRAM);   // never touches flash
   Serial.println("Bluetooth: waiting for the phone");
 }
 
@@ -354,6 +370,7 @@ int BleTunnel::open() {
   if (!sendSealed(m, 2)) { state = T_CLOSED; return 0; }
   uint32_t t0 = millis();
   while (state == T_OPENING && millis() - t0 < 12000) delay(5);
+  Serial.printf("Bluetooth: connection %u %s after %u ms\n", id, state == T_OPEN ? "open" : state == T_OPENING ? "timed out" : "refused", (unsigned)(millis() - t0));
   if (state != T_OPEN) {
     uint8_t c[2] = { 'C', id };   // let the phone drop it too, if it's still trying
     if (bleLinked()) sendSealed(c, 2);

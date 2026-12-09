@@ -25,6 +25,8 @@
 #include <time.h>
 #include <Update.h>
 #include "esp_ota_ops.h"
+#include "mbedtls/platform.h"
+#include "freertos/idf_additions.h"
 #include <vector>
 #include <lvgl.h>
 #include "pin_config.h"   // must come before XPowersLib (defines the PMU chip)
@@ -131,7 +133,15 @@ void loadSettings() {
 void saveSetting(const char *key, int v) { prefs.putInt(key, v); }
 void saveFlag(const char *key, bool v) { prefs.putBool(key, v); }
 
-void applyVolume() { if (es8311) es8311_voice_volume_set(es8311, setVolume, NULL); }
+// The speech arrives at full digital loudness, so the speaker chip must never add gain on top
+// (that clips the peaks: a harsh, too-close-to-the-mic sound). 100% = 0 dB, the loudest clean
+// level; each step down is 0.4 dB quieter (0% = muted). Chip register: 0xBF = 0 dB, 0.5 dB steps.
+void applyVolume() {
+  if (!es8311) return;
+  int v = constrain(setVolume, 0, 100);
+  int reg = v == 0 ? 0 : 0xBF - (100 - v) * 4 / 5;
+  es8311_dac_volume_reg_set(es8311, (uint8_t)reg);
+}
 
 // ---------------- audio ----------------
 bool initAudio() {
@@ -346,7 +356,9 @@ int serverRequest(const char *method, const String &path, String &body, uint32_t
   if (viaPhone()) {
     bool chunked; int32_t length;
     bleSetBusy(true);   // a faster link while this goes through
+    uint32_t t0 = millis();
     int code = phoneRequest(bleNet, method, path, nullptr, 0, nullptr, chunked, length, timeoutMs);
+    Serial.printf("Through the phone: %s %s -> %d (%u ms)\n", method, path.substring(0, path.indexOf('?') < 0 ? path.length() : path.indexOf('?')).c_str(), code, (unsigned)(millis() - t0));
     if (code == 200) {
       BodyReader rd(&bleNet, chunked);
       static uint8_t buf[512];
@@ -589,7 +601,7 @@ void handleTalk() {
   recFrames = 0; recDone = false; uploadAbort = false; uploadResult = 0;
   bool phone = viaPhone();
   talkConn = phone ? (Client *)&bleTalk : (Client *)&talkClient;
-  talkUlaw = awayMode || phone;   // 8-bit audio: half the data (fits Bluetooth comfortably)
+  talkUlaw = awayMode || phone;   // 8-bit audio: half the data (full quality stutters over Bluetooth)
   if (phone) { bleSetBusy(true); Serial.println("Talking through the phone (Bluetooth)"); }
   else if (talkUlaw) Serial.println("Away mode: 8-bit audio");
   Serial.printf("Free internal memory %u KB (largest block %u KB)\n",
@@ -1269,6 +1281,7 @@ bool connectTo(const String &ssid) {
   Serial.printf("Joining %s%s\n", ssid.c_str(), isPhone(ssid) ? " (phone hotspot)" : "");
   WiFi.begin(ssid.c_str(), pw.length() ? pw.c_str() : nullptr);
   for (int i = 0; i < 120 && WiFi.status() != WL_CONNECTED; i++) delay(100);
+  if (WiFi.status() != WL_CONNECTED) Serial.printf("Couldn't join %s (status %d)\n", ssid.c_str(), (int)WiFi.status());
   return WiFi.status() == WL_CONNECTED;
 }
 
@@ -1448,12 +1461,23 @@ void setup() {
   if (state != SHOW_ERROR) state = NO_WIFI;
   setenv("TZ", TIMEZONE, 1);   // local time even before (or without) Wi-Fi
   tzset();
+  // TLS (HTTPS over Wi-Fi) wants ~40 KB of fast internal memory, which Bluetooth no longer
+  // leaves. Let it use the 8 MB PSRAM instead (internal only if PSRAM is somehow full).
+  mbedtls_platform_set_calloc_free(
+    [](size_t n, size_t size) -> void * {
+      void *p = heap_caps_calloc(n, size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+      return p ? p : heap_caps_calloc(n, size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    },
+    [](void *p) { heap_caps_free(p); });
   bleInit(DEVICE_TOKEN, FW_BUILD);
 
-  xTaskCreatePinnedToCore(audioTask, "audio", 16384, nullptr, 5, &audioTaskHandle, 0);
+  xTaskCreatePinnedToCoreWithCaps(audioTask, "audio", 16384, nullptr, 5, &audioTaskHandle, 0, MALLOC_CAP_SPIRAM);   // never writes flash
   xTaskCreatePinnedToCore(wifiTask, "wifi", 8192, nullptr, 2, nullptr, 0);
-  xTaskCreatePinnedToCore(uploaderTask, "upload", 12288, nullptr, 4, &uploaderHandle, 0);
-  xTaskCreatePinnedToCore(netTask, "net", 12288, nullptr, 3, nullptr, 0);
+  // The uploader never touches flash, so its stack can live in the big PSRAM: fast internal
+  // memory is scarce with Bluetooth on (Wi-Fi needs ~30 KB of it to connect).
+  xTaskCreatePinnedToCoreWithCaps(uploaderTask, "upload", 12288, nullptr, 4, &uploaderHandle, 0, MALLOC_CAP_SPIRAM);
+  if (xTaskCreatePinnedToCore(netTask, "net", 10240, nullptr, 3, nullptr, 0) != pdPASS)   // internal: updates write to flash
+    Serial.println("Couldn't start the network task (out of memory)");
   Serial.printf("Pendant ready (firmware %s)\n", FW_BUILD);
 }
 

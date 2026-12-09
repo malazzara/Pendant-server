@@ -353,6 +353,12 @@ void es8311_delete(es8311_handle_t dev)
     free(dev);
 }
 
+// Pendant: set the DAC volume register directly (0xBF = 0 dB, 0.5 dB steps).
+esp_err_t es8311_dac_volume_reg_set(es8311_handle_t dev, uint8_t reg)
+{
+    return es8311_write_reg(dev, ES8311_DAC_REG32, reg);
+}
+
 esp_err_t es8311_voice_volume_set(es8311_handle_t dev, int volume, int *volume_set)
 {
     if (volume < 0) {
