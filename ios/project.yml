@@ -11,7 +11,7 @@ settings:
     SWIFT_VERSION: "6.0"
     SWIFT_STRICT_CONCURRENCY: complete
     MARKETING_VERSION: "1.0"
-    CURRENT_PROJECT_VERSION: "4"      # bump for every TestFlight upload
+    CURRENT_PROJECT_VERSION: "5"      # bump for every TestFlight upload
     DEVELOPMENT_TEAM: "55JAWAKBS3"    # Michael's Apple Team ID (developer.apple.com > Account)
     CODE_SIGN_STYLE: Automatic
     TARGETED_DEVICE_FAMILY: "1"
