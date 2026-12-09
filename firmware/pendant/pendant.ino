@@ -96,7 +96,7 @@ std::vector<AlarmItem> alarms;          // guarded by dataLock
 std::vector<String> runningJobs;        // titles, guarded by dataLock
 std::vector<String> firedIds, seenInbox, pendingAcks, pendingReads;
 volatile bool wantEvents = false;
-volatile int alertKind = 0;             // 0 none, 1 timer/reminder, 2 job finished, 3 morning briefing
+volatile int alertKind = 0;             // 0 none, 1 timer/reminder, 2 job finished, 3 morning briefing, 4 find my pendant
 volatile bool alertRinging = false;
 volatile uint32_t alertEpoch = 0;       // bumps when a new alert should show
 String alertTitle, alertText, alertId;  // guarded by dataLock
@@ -292,7 +292,7 @@ void speakerSilence() {
 
 // A soft two-note chime (for timers, reminders and finished jobs). Silent in quiet mode.
 void playChime() {
-  if (setQuiet) return;
+  if (setQuiet && alertKind != 4) return;   // "find my pendant" rings even in quiet mode
   static int16_t stereo[1024];
   const float notes[2] = { 1046.5f, 1568.0f };   // C6 then G6
   const int lens[2] = { 2600, 5600 };             // samples at 16 kHz
@@ -653,7 +653,7 @@ void raiseAlert(int kind, const String &id, const String &title, const String &t
 }
 
 void dismissAlert() {   // called by the screen
-  if (alertKind >= 2) { xSemaphoreTake(dataLock, portMAX_DELAY); pendingReads.push_back(alertId); xSemaphoreGive(dataLock); }
+  if (alertKind == 2 || alertKind == 3) { xSemaphoreTake(dataLock, portMAX_DELAY); pendingReads.push_back(alertId); xSemaphoreGive(dataLock); }
   alertRinging = false;
   alertKind = 0;
 }
@@ -683,6 +683,7 @@ void fetchEvents() {
   alarms = list;
   runningJobs = jobs;
   xSemaphoreGive(dataLock);
+  if (doc["find"] | false) { raiseAlert(4, "", "Here I am", "Your phone asked me to chime."); return; }   // find my pendant
   for (JsonObject it : doc["inbox"].as<JsonArray>()) {   // a background job finished
     String id = (const char *)(it["id"] | "");
     if (contains(seenInbox, id) || alertKind) continue;
@@ -839,14 +840,15 @@ void audioTask(void *) {
       }
     }
     // check for new timers and finished jobs: right after a question, every 30 s while a
-    // background job is running, otherwise every 10 minutes (each check briefly uses the network)
+    // background job is running, otherwise every minute (every 10 in away mode, to save the
+    // phone's data). Timers set from the phone and "find my pendant" arrive this way.
     static uint32_t lastEvents = 0;
     bool jobsRunning;
     xSemaphoreTake(dataLock, portMAX_DELAY);
     jobsRunning = !runningJobs.empty();
     bool acks = !pendingAcks.empty() || !pendingReads.empty();
     xSemaphoreGive(dataLock);
-    uint32_t every = jobsRunning ? 30000 : acks ? 5000 : 600000;
+    uint32_t every = jobsRunning ? 30000 : acks ? 5000 : awayMode ? 600000 : 60000;
     bool netOk = WiFi.status() == WL_CONNECTED && state == IDLE && !talkHeld;
     if (netOk && (wantEvents || lastEvents == 0 || millis() - lastEvents > every)) {
       wantEvents = false;

@@ -57,7 +57,9 @@ struct HomeView: View {
         if let error = model.error {
             ErrorBanner(message: error) { Task { await model.load(app: app) } }
         }
-        PendantCard(status: model.status)
+        PendantCard(status: model.status) {
+            do { try await app.api.findPendant(); return true } catch { return false }
+        }
         if !model.jobs.isEmpty { WorkingOnCard(jobs: model.jobs) }
     }
 

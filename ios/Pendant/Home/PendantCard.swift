@@ -3,6 +3,11 @@ import SwiftUI
 /// Battery, online/last seen, network, signal, firmware.
 struct PendantCard: View {
     let status: AppStatus?
+    /// Find my pendant; returns false if the server couldn't be reached.
+    var find: (() async -> Bool)?
+    @State private var finding = FindState.idle
+
+    enum FindState { case idle, asking, asked, failed }
 
     var body: some View {
         Card(title: "Pendant") {
@@ -27,6 +32,7 @@ struct PendantCard: View {
                                  variable: signalLevel(p.rssi))
                         }
                         Text("Firmware \(p.fw)").font(.footnote).foregroundStyle(Color.pTertiary)
+                        if let find { findButton(find) }
                         if let latest = status?.latestFirmware, !latest.isEmpty, latest != p.fw {
                             Label("Update available — tap Update now on the pendant", systemImage: "arrow.down.circle.fill")
                                 .font(.subheadline.weight(.medium))
@@ -38,6 +44,35 @@ struct PendantCard: View {
                 Text(status == nil ? "Loading…" : "The pendant hasn't checked in since the server started.")
                     .foregroundStyle(Color.pSecondary)
             }
+        }
+    }
+
+    private func findButton(_ find: @escaping () async -> Bool) -> some View {
+        Button {
+            Haptics.tap()
+            finding = .asking
+            Task {
+                finding = await find() ? .asked : .failed
+                try? await Task.sleep(for: .seconds(60))
+                finding = .idle
+            }
+        } label: {
+            Label(findTitle, systemImage: finding == .asked ? "speaker.wave.2.fill" : "dot.radiowaves.left.and.right")
+                .font(.subheadline.weight(.medium))
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 10)
+                .background(Color.pHairline, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+        .foregroundStyle(finding == .failed ? Color.pAmber : Color.pLink)
+        .disabled(finding == .asking || finding == .asked)
+    }
+
+    private var findTitle: String {
+        switch finding {
+        case .idle: "Find pendant"
+        case .asking: "Asking…"
+        case .asked: "It will chime within a minute"
+        case .failed: "Couldn't reach the server. Try again"
         }
     }
 

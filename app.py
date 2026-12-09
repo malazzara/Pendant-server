@@ -81,6 +81,7 @@ def _start_warm_up() -> None:
         threading.Thread(target=warm_up, daemon=True).start()
         import events
         threading.Thread(target=events.briefing_scheduler, daemon=True).start()
+        threading.Thread(target=events.alarm_pusher, daemon=True).start()
 _claude_lock = threading.Lock()
 _whisper = None
 _whisper_lock = threading.Lock()
@@ -384,7 +385,16 @@ def get_events(request: Request, authorization: str | None = Header(default=None
     inbox = [{"id": i["id"], "title": i["title"], "text": i["text"][:600], "t": i["t"], "kind": i.get("kind", "job")}
              for i in events.unread()]
     return {"now": int(time.time()), "alarms": events.pending_alarms(), "inbox": inbox,
-            "jobs": [j["title"] for j in events.running_jobs()]}
+            "jobs": [j["title"] for j in events.running_jobs()], "find": events.take_find()}
+
+
+@app.post("/v1/find")
+def find_pendant(authorization: str | None = Header(default=None)):
+    """Find my pendant (from the app): it chimes at its next check-in, within about a minute."""
+    check_auth(authorization)
+    import events
+    events.request_find()
+    return {"ok": True}
 
 
 @app.post("/v1/alarms/{alarm_id}/done")

@@ -58,20 +58,24 @@ def _auth() -> str:
     return tok
 
 
-def send(title: str, body: str, data: dict | None = None) -> None:
-    """Notify every registered phone. Quietly does nothing if push isn't set up."""
+def send(title: str, body: str, data: dict | None = None, category: str = "") -> None:
+    """Notify every registered phone. Quietly does nothing if push isn't set up.
+    category: TIMER or RESULT; the app shows buttons for it (Snooze, Follow up...)."""
     if not enabled():
         return
-    threading.Thread(target=_send, args=(title, body, data or {}), daemon=True).start()
+    threading.Thread(target=_send, args=(title, body, data or {}, category), daemon=True).start()
 
 
-def _send(title: str, body: str, data: dict) -> None:
+def _send(title: str, body: str, data: dict, category: str = "") -> None:
     global _client
     try:
         import httpx
         if _client is None:
             _client = httpx.Client(http2=True, timeout=15)
-        payload = {"aps": {"alert": {"title": title, "body": body[:240]}, "sound": "default"}, **data}
+        aps = {"alert": {"title": title, "body": body[:240]}, "sound": "default"}
+        if category:
+            aps["category"] = category
+        payload = {"aps": aps, **data}
         dead = []
         for t in _tokens():
             host = "api.sandbox.push.apple.com" if t["sandbox"] else "api.push.apple.com"

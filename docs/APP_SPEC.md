@@ -113,6 +113,12 @@ scrolls to that inbox item. Inbox items come from `GET /v1/inbox` →
 `{"items":[{id,title,text,t,read,kind}], "jobs":[titles]}`; `kind` is `job` or `briefing`.
 Mark read with `POST /v1/inbox/{id}/read`.
 
+Buttons (the server sets `aps.category`; the app registers them in `NotificationActions.swift`):
+- `RESULT` (a hand-off finished; keys `inbox`, `title`): **Follow up** (type what's next; it
+  starts a new hand-off that includes the earlier result) and **Mark as read**.
+- `TIMER` (a timer or reminder came due; keys `alarm`, `label`): **Snooze 5 min** and
+  **Snooze 10 min** (a new timer with the same label). The pendant rings it too.
+
 ## Server API (all need `Authorization: Bearer <token>` except /health)
 | Method | Path | Body → Response |
 |---|---|---|
@@ -128,6 +134,7 @@ Mark read with `POST /v1/inbox/{id}/read`.
 | POST | /v1/inbox/{id}/read | → `{"ok":true}` |
 | POST | /v1/chat | `{"text"}` → `{"answer"}` |
 | POST | /v1/handoff | `{"task","title"}` → `{"message"}` |
+| POST | /v1/find | find my pendant: it chimes at its next check-in (about a minute), even in quiet mode → `{"ok":true}` |
 | POST | /v1/app/register | `{"token","sandbox","name"}` → `{"ok","push_ready"}` |
 | POST | /v1/talk?raw=1 | streamed voice (below) |
 

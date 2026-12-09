@@ -57,6 +57,10 @@ actor DemoAPI: PendantAPI {
 
     func inbox() async throws -> InboxResponse { InboxResponse(items: inboxItems, jobs: ["Research POS systems"]) }
 
+    func findPendant() async throws {
+        try await Task.sleep(for: .milliseconds(400))
+    }
+
     func markRead(_ id: String) async throws {
         if let i = inboxItems.firstIndex(where: { $0.id == id }) { inboxItems[i].read = true }
     }

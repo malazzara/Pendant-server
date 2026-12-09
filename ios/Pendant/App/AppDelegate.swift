@@ -8,6 +8,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
     func application(_ application: UIApplication,
                      didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         UNUserNotificationCenter.current().delegate = self
+        NotificationActions.register()
         if model.pairing != nil {
             // Already allowed earlier: refresh the token silently each launch (it can change).
             Task {
@@ -33,9 +34,12 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         return [.banner, .sound, .list]
     }
 
-    // Tapping a notification opens Home at that inbox item.
+    // Tapping a notification opens Home at that inbox item; its buttons (Snooze, Follow up,
+    // Mark as read) do their thing without opening the app.
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,
                                             didReceive response: UNNotificationResponse) async {
+        let api = await MainActor.run { model.api }
+        if await NotificationActions.handle(response, api: api) { return }
         let id = response.notification.request.content.userInfo["inbox"] as? String
         await MainActor.run { model.openInbox(id) }
     }

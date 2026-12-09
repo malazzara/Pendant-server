@@ -134,7 +134,8 @@ def add_inbox(title: str, text: str, kind: str = "job") -> dict:
         if kind == "briefing":
             push.send("Good morning", "Your briefing is ready on the pendant.", {"inbox": item["id"]})
         else:
-            push.send(f"Done: {item['title']}", item["text"], {"inbox": item["id"]})
+            push.send(f"Done: {item['title']}", item["text"], {"inbox": item["id"], "title": item["title"]},
+                      category="RESULT")
     except Exception as e:
         print(f"push: {e!r}", flush=True)
     return item
@@ -163,6 +164,47 @@ def get_inbox_item(item_id: str) -> dict | None:
 
 def finished_titles(since: float) -> list[str]:
     return [i["title"] for i in _load(INBOX_FILE) if i.get("kind", "job") == "job" and i["t"] >= since]
+
+
+# ---------- timers on the phone too ----------
+# The pendant rings alarms by its own clock; this also sends the phone a notification
+# (with Snooze buttons) when one comes due.
+_pushed_alarms: set[str] = set()
+
+
+def alarm_pusher() -> None:
+    while True:
+        try:
+            now = time.time()
+            for a in _load(ALARMS_FILE):
+                if a["id"] in _pushed_alarms or not (now - 120 < a["at"] <= now):
+                    continue
+                _pushed_alarms.add(a["id"])
+                import push
+                timer = a.get("kind") == "timer"
+                push.send("Time's up" if timer else "Reminder", a["label"],
+                          {"alarm": a["id"], "label": a["label"]}, category="TIMER")
+        except Exception as e:
+            print(f"alarm pusher: {e!r}", flush=True)
+        time.sleep(2)
+
+
+# ---------- find my pendant ----------
+# The app asks; the pendant picks it up at its next check-in (within about a minute) and chimes.
+_find_requested = 0.0
+
+
+def request_find() -> None:
+    global _find_requested
+    _find_requested = time.time()
+
+
+def take_find() -> bool:
+    """True once per request, if it was asked for in the last 5 minutes."""
+    global _find_requested
+    wanted = time.time() - _find_requested < 300
+    _find_requested = 0.0
+    return wanted
 
 
 # ---------- the morning briefing ----------

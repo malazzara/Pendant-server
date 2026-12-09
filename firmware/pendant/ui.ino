@@ -1059,7 +1059,7 @@ static void enterScreen(Scr s) {
       lv_label_set_text(alertTitleLbl, title.c_str());
       lv_label_set_text(alertTextLbl, alertText.c_str());
       xSemaphoreGive(dataLock);
-      lv_img_set_src(alertOrb, brief ? &orb_teal : job ? &orb_blue : &orb_amber);
+      lv_img_set_src(alertOrb, brief || alertKind == 4 ? &orb_teal : job ? &orb_blue : &orb_amber);
       lv_label_set_text(alertHint, job ? "Tap to hear it  \xC2\xB7  swipe to dismiss" : "Tap to dismiss");
       break;
     }
@@ -1153,7 +1153,7 @@ void uiLoop() {
     else if (cur == S_MESSAGE) { state = IDLE; go(S_HOME, LV_SCR_LOAD_ANIM_FADE_ON); }
     else if (cur == S_CHARGING) go(S_HOME, LV_SCR_LOAD_ANIM_FADE_ON);
     else if (cur == S_ALERT) {
-      if (alertKind >= 2) { alertRinging = false; alertKind = 0; wantSpeakInbox = true; }   // read it out
+      if (alertKind == 2 || alertKind == 3) { alertRinging = false; alertKind = 0; wantSpeakInbox = true; }   // read it out
       else { dismissAlert(); go(S_HOME, LV_SCR_LOAD_ANIM_FADE_ON); }
     }
   }

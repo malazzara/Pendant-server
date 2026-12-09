@@ -24,6 +24,8 @@ protocol PendantAPI: Sendable {
     func status() async throws -> AppStatus
     func inbox() async throws -> InboxResponse
     func markRead(_ id: String) async throws
+    /// Find my pendant: it chimes at its next check-in (within about a minute), even in quiet mode.
+    func findPendant() async throws
     func alarms() async throws -> [Alarm]
     func addTimer(seconds: Int, label: String) async throws -> [Alarm]
     func addReminder(when: String, label: String) async throws -> [Alarm]
@@ -106,6 +108,7 @@ struct LiveAPI: PendantAPI {
     func status() async throws -> AppStatus { try await call("GET", "v1/app/status") }
     func inbox() async throws -> InboxResponse { try await call("GET", "v1/inbox") }
     func markRead(_ id: String) async throws { let _: OK = try await call("POST", "v1/inbox/\(id)/read") }
+    func findPendant() async throws { let _: OK = try await call("POST", "v1/find") }
 
     func alarms() async throws -> [Alarm] {
         let r: AlarmsResponse = try await call("GET", "v1/alarms"); return r.items
