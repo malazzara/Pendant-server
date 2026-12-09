@@ -125,16 +125,28 @@ static bool notifyRaw(const uint8_t *wire, size_t len) {
 // would no longer agree, so the link is dropped (the phone reconnects and starts over).
 static bool sendSealed(const uint8_t *inner, size_t len) {
   if (linkState != L_LINKED || len > maxInner()) return false;
-  static uint8_t wire[600];
+  // All in fixed internal memory: the AES hardware works by DMA, and data on a PSRAM stack needs
+  // a bounce buffer that can't always be had (then the encryption fails and the phone, rightly,
+  // rejects the packet and hangs up).
+  static uint8_t wire[600], plain[600], iv[12];
   xSemaphoreTake(txLock, portMAX_DELAY);
   bool ok = false;
   if (linkState == L_LINKED) {
-    uint8_t iv[12];
-    makeNonce(iv, 2, txCounter++);
+    memcpy(plain, inner, len);
+    makeNonce(iv, 2, txCounter);
     wire[0] = WIRE_SEALED;
-    mbedtls_gcm_crypt_and_tag(&gcmTx, MBEDTLS_GCM_ENCRYPT, len, iv, 12, nullptr, 0, inner, wire + 1, TAG_LEN, wire + 1 + len);
-    ok = notifyRaw(wire, 1 + len + TAG_LEN);
-    if (!ok) requestDrop("couldn't send to the phone");
+    int rc = -1;
+    for (int tries = 0; tries < 20 && rc != 0; tries++) {   // out of memory for a moment: wait and retry
+      rc = mbedtls_gcm_crypt_and_tag(&gcmTx, MBEDTLS_GCM_ENCRYPT, len, iv, 12, nullptr, 0, plain, wire + 1, TAG_LEN, wire + 1 + len);
+      if (rc != 0) delay(5);
+    }
+    if (rc != 0) {
+      Serial.printf("Bluetooth: couldn't encrypt (%d)\n", rc);   // nothing sent, the counter is unchanged
+    } else {
+      txCounter++;
+      ok = notifyRaw(wire, 1 + len + TAG_LEN);
+      if (!ok) requestDrop("couldn't send to the phone");
+    }
   }
   xSemaphoreGive(txLock);
   return ok;
