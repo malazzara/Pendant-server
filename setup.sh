@@ -27,7 +27,7 @@ for i in $(seq 1 120); do
   sleep 5
 done
 apt-get update -q
-apt-get install -y -q python3-venv python3-pip ffmpeg caddy curl openssl ca-certificates rsync unattended-upgrades
+apt-get install -y -q python3-venv python3-pip ffmpeg caddy curl openssl ca-certificates rsync unattended-upgrades qrencode
 # install security patches automatically
 printf 'APT::Periodic::Update-Package-Lists "1";\nAPT::Periodic::Unattended-Upgrade "1";\n' > /etc/apt/apt.conf.d/20auto-upgrades
 
@@ -43,7 +43,7 @@ npm install -g @anthropic-ai/claude-code >/dev/null
 echo "==> Creating service user and folders"
 id pendant &>/dev/null || useradd --system --home-dir "$DATA_DIR" --create-home --shell /bin/bash pendant
 mkdir -p "$APP_DIR" "$DATA_DIR/voices" "$DATA_DIR/workspace/notes" /etc/pendant
-cp "$SRC_DIR/app.py" "$SRC_DIR/talk.py" "$SRC_DIR/events.py" "$SRC_DIR/memory.py" "$SRC_DIR/integrations.py" "$SRC_DIR/workspace-tools/weather.py" "$APP_DIR/"
+cp "$SRC_DIR/app.py" "$SRC_DIR/talk.py" "$SRC_DIR/events.py" "$SRC_DIR/memory.py" "$SRC_DIR/integrations.py" "$SRC_DIR/settings.py" "$SRC_DIR/push.py" "$SRC_DIR/workspace-tools/weather.py" "$APP_DIR/"
 cp "$SRC_DIR/workspace-CLAUDE.md" "$DATA_DIR/workspace/CLAUDE.md"
 install -m 755 "$SRC_DIR/pendant-login.sh" /usr/local/bin/pendant-login
 install -m 755 "$SRC_DIR/pendant-apikey.sh" /usr/local/bin/pendant-apikey
@@ -57,7 +57,7 @@ chown -R pendant:pendant "$DATA_DIR"
 echo "==> Installing Python packages (takes a few minutes)"
 [[ -d "$APP_DIR/venv" ]] || python3 -m venv "$APP_DIR/venv"
 "$APP_DIR/venv/bin/pip" install -q --upgrade pip
-"$APP_DIR/venv/bin/pip" install -q fastapi "uvicorn[standard]" faster-whisper piper-tts anthropic numpy httpx icalendar recurring-ical-events
+"$APP_DIR/venv/bin/pip" install -q fastapi "uvicorn[standard]" faster-whisper piper-tts anthropic numpy "httpx[http2]" icalendar recurring-ical-events pyjwt cryptography
 
 echo "==> Downloading the voice and speech-recognition models"
 sudo -u pendant "$APP_DIR/venv/bin/python" -m piper_tts.download_voices --download-dir "$DATA_DIR/voices" "$VOICE"

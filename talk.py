@@ -22,20 +22,26 @@ from zoneinfo import ZoneInfo
 import numpy as np
 
 import events
+import settings
 import integrations
 from memory import Memory
 
-ANTHROPIC_MODEL = os.environ.get("ANTHROPIC_MODEL", "claude-haiku-5-5")
-OWNER_LOCATION = os.environ.get("OWNER_LOCATION", "Jacksonville, North Carolina")
-OWNER_CITY, _, OWNER_REGION = OWNER_LOCATION.partition(", ")
-OWNER_LATLON = os.environ.get("OWNER_LATLON", "34.7541,-77.4302")
+# These can be changed from the phone app (settings.py); read fresh each time.
+def model() -> str:
+    return settings.get("ANTHROPIC_MODEL", "claude-haiku-5-5")
+
+
+def owner_location() -> str:
+    return settings.get("OWNER_LOCATION", "Jacksonville, North Carolina")
+
+
+def owner_latlon() -> str:
+    return settings.get("OWNER_LATLON", "34.7541,-77.4302")
 OWNER_TZ = os.environ.get("OWNER_TZ", "America/New_York")
 TALK_MAX_TOKENS = int(os.environ.get("TALK_MAX_TOKENS", "700"))
 WEB_SEARCHES_PER_QUESTION = int(os.environ.get("WEB_SEARCHES_PER_QUESTION", "3"))
 MEMORY_TURNS = 8  # past question/answer pairs kept for follow-ups
 # Premium voice (optional): ElevenLabs. Without a key the free on-server Piper voice is used.
-ELEVENLABS_KEY = os.environ.get("ELEVENLABS_API_KEY", "")
-ELEVENLABS_VOICE = os.environ.get("ELEVENLABS_VOICE_ID", "JBFqnCBsd6RMkjVDRZzb")
 ELEVENLABS_MODEL = os.environ.get("ELEVENLABS_MODEL", "eleven_flash_v2_5")
 
 VOICE_RULES = """You are the voice assistant inside a small wearable pendant. Your replies are
@@ -184,7 +190,7 @@ class Talker:
 
     def synth(self, text: str) -> bytes:
         """Text -> 16 kHz mono int16 PCM. Premium voice if set up, else Piper."""
-        if ELEVENLABS_KEY:
+        if settings.get("ELEVENLABS_API_KEY"):
             try:
                 return self._synth_elevenlabs(text)
             except Exception as e:
@@ -196,9 +202,9 @@ class Talker:
         if not hasattr(self, "_http"):
             self._http = httpx.Client(timeout=15)   # keeps the connection warm between sentences
         r = self._http.post(
-            f"https://api.elevenlabs.io/v1/text-to-speech/{ELEVENLABS_VOICE}/stream",
+            f"https://api.elevenlabs.io/v1/text-to-speech/{settings.get('ELEVENLABS_VOICE_ID', 'JBFqnCBsd6RMkjVDRZzb')}/stream",
             params={"output_format": "pcm_16000"},
-            headers={"xi-api-key": ELEVENLABS_KEY},
+            headers={"xi-api-key": settings.get("ELEVENLABS_API_KEY")},
             json={"text": text, "model_id": ELEVENLABS_MODEL},
         )
         r.raise_for_status()
@@ -220,7 +226,7 @@ class Talker:
             if name == "get_weather":
                 from weather import forecast
 
-                return forecast(args.get("latlon") or OWNER_LATLON)
+                return forecast(args.get("latlon") or owner_latlon())
             if name == "save_note":
                 topic = re.sub(r"[^a-z0-9]+", "-", (args.get("topic") or "general").lower()).strip("-") or "general"
                 note = " ".join((args.get("note") or "").split())
@@ -253,7 +259,7 @@ class Talker:
                 return events.cancel_alarm(args.get("which", ""))
             if name == "hand_off":
                 now = datetime.now(ZoneInfo(OWNER_TZ))
-                ctx = (f"Right now it is {now.strftime('%A, %B %-d, %Y, %-I:%M %p')}. The owner is in {OWNER_LOCATION}. "
+                ctx = (f"Right now it is {now.strftime('%A, %B %-d, %Y, %-I:%M %p')}. The owner is in {owner_location()}. "
                        "Save anything worth keeping as a file in the jobs/ folder.\n" + self.longterm.as_prompt())
                 title = (args.get("title") or "Your task").strip()
                 events.start_job(args.get("task", ""), title, self.notes_dir.parent, ctx)
@@ -265,7 +271,7 @@ class Talker:
     def system_prompt(self) -> str:
         now = datetime.now(ZoneInfo(OWNER_TZ))
         p = (VOICE_RULES + f"\n\nRight now it is {now.strftime('%A, %B %-d, %Y, %-I:%M %p')}. "
-             f"The owner is in {OWNER_LOCATION}; assume that location unless they name another.")
+             f"The owner is in {owner_location()}; assume that location unless they name another.")
         if integrations.qbo_enabled():
             p += "\nConnected QuickBooks companies: " + ", ".join(integrations.qbo_companies()) + "."
         mem = self.longterm.as_prompt()
@@ -349,7 +355,7 @@ class Talker:
             out.put(_frame("D"))
             out.put(None)
             print(f"talk timing: transcribe {t1 - t0:.1f}s, total {time.time() - t0:.1f}s, "
-                  f"model {ANTHROPIC_MODEL}" + (" (interrupted)" if cancel.is_set() else ""), flush=True)
+                  f"model {model()}" + (" (interrupted)" if cancel.is_set() else ""), flush=True)
 
     def _ask(self, question: str, sentences: "queue.Queue", cancel: threading.Event | None = None) -> str:
         cancel = cancel or threading.Event()
@@ -359,13 +365,14 @@ class Talker:
         messages = list(self.memory) + [{"role": "user", "content": question}]
         tools = self.tools() + [{
             "type": "web_search_20250305", "name": "web_search", "max_uses": WEB_SEARCHES_PER_QUESTION,
-            "user_location": {"type": "approximate", "city": OWNER_CITY, "region": OWNER_REGION,
+            "user_location": {"type": "approximate", "city": owner_location().partition(", ")[0],
+                              "region": owner_location().partition(", ")[2],
                               "country": "US", "timezone": OWNER_TZ},
         }]
         spoken = []
         buf = ""
         for _ in range(6):  # tool rounds
-            with self.client.messages.stream(model=ANTHROPIC_MODEL, max_tokens=TALK_MAX_TOKENS,
+            with self.client.messages.stream(model=model(), max_tokens=TALK_MAX_TOKENS,
                                              system=self.system_prompt(), messages=messages, tools=tools) as st:
                 for delta in st.text_stream:
                     if cancel.is_set():   # you interrupted: stop generating
@@ -451,6 +458,16 @@ class Talker:
         while (item := out.get()) is not None:
             yield item
 
+    # ---------- typed chat (phone app) ----------
+    def ask_text(self, question: str) -> str:
+        """Same brain and memory as the pendant, answered as text for the phone app."""
+        sentences: "queue.Queue[str | None]" = queue.Queue()
+        with self.lock:
+            answer = self._ask(question, sentences)
+        self.log_exchange(question, answer)
+        self.longterm.learn_async(question, answer)
+        return answer
+
     # ---------- the morning briefing ----------
     def gather_briefing(self) -> str:
         """Collect what the briefing talks about (each part is skipped if it isn't connected)."""
@@ -458,7 +475,7 @@ class Talker:
         now = datetime.now(ZoneInfo(OWNER_TZ))
         parts = [f"Today is {now.strftime('%A, %B %-d')}, {now.strftime('%-I:%M %p')}."]
         for label, fn in [
-            ("WEATHER", lambda: forecast(OWNER_LATLON, periods=3)),
+            ("WEATHER", lambda: forecast(owner_latlon(), periods=3)),
             ("CALENDAR TODAY", lambda: integrations.calendar_events("", 1) if integrations.calendar_enabled() else None),
             ("UNREAD EMAIL", lambda: integrations.email_inbox(count=12) if integrations.email_enabled() else None),
             ("TIMERS AND REMINDERS", lambda: events.list_alarms()),
@@ -475,7 +492,7 @@ class Talker:
     def briefing_text(self) -> str:
         data = self.gather_briefing()
         msg = self.client.messages.create(
-            model=ANTHROPIC_MODEL, max_tokens=600, system=self.system_prompt(),
+            model=model(), max_tokens=600, system=self.system_prompt(),
             messages=[{"role": "user", "content":
                 "Give me my morning briefing, spoken, about 45 seconds. Open with a short good morning and "
                 "today's weather in one or two sentences (high, low, rain chances). Then today's calendar, "

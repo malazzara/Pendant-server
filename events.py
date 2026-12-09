@@ -129,7 +129,19 @@ def add_inbox(title: str, text: str, kind: str = "job") -> dict:
             items = [i for i in items if i.get("kind") != "briefing" or i.get("read")]
         items.append(item)
         _save(INBOX_FILE, items[-50:])
+    try:   # tell the phone app too
+        import push
+        if kind == "briefing":
+            push.send("Good morning", "Your briefing is ready on the pendant.", {"inbox": item["id"]})
+        else:
+            push.send(f"Done: {item['title']}", item["text"], {"inbox": item["id"]})
+    except Exception as e:
+        print(f"push: {e!r}", flush=True)
     return item
+
+
+def all_inbox() -> list:
+    return list(reversed(_load(INBOX_FILE)))
 
 
 def mark_read(item_id: str) -> None:
@@ -160,7 +172,8 @@ BRIEFING_FILE = DATA / "briefing.json"
 
 
 def briefing_time() -> tuple[int, int] | None:
-    t = os.environ.get("BRIEFING_TIME", "07:00").strip().lower()
+    import settings
+    t = settings.get("BRIEFING_TIME", "07:00").lower()
     if t in ("", "off", "none", "no"):
         return None
     h, _, m = t.partition(":")

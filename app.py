@@ -369,10 +369,18 @@ def history(limit: int = 30, authorization: str | None = Header(default=None)):
     return {"items": read_history(max(1, min(limit, 200)))}
 
 
+_pendant_status: dict = {}
+
+
 @app.get("/v1/events")
-def get_events(authorization: str | None = Header(default=None)):
+def get_events(request: Request, authorization: str | None = Header(default=None)):
     check_auth(authorization)
     import events
+    q = request.query_params   # the pendant reports how it's doing each time it checks in
+    if q.get("fw"):
+        _pendant_status.update({"seen": int(time.time()), "fw": q.get("fw"), "battery": int(q.get("bat", -1)),
+                                "charging": q.get("chg") == "1", "away": q.get("away") == "1",
+                                "rssi": int(q.get("rssi", 0))})
     inbox = [{"id": i["id"], "title": i["title"], "text": i["text"][:600], "t": i["t"], "kind": i.get("kind", "job")}
              for i in events.unread()]
     return {"now": int(time.time()), "alarms": events.pending_alarms(), "inbox": inbox,
@@ -458,9 +466,6 @@ def notes(authorization: str | None = Header(default=None)):
     return {"items": read_notes()}
 
 
-DEEPGRAM_KEY = os.environ.get("DEEPGRAM_API_KEY", "")
-
-
 async def _ws_connect(url: str, headers: dict):
     import websockets
     try:
@@ -478,12 +483,14 @@ async def receive_audio(request: Request, codec: str, live: bool):
     ws = None
     finals: list[str] = []
     reader = None
-    if DEEPGRAM_KEY and live:
+    import settings
+    deepgram_key = settings.get("DEEPGRAM_API_KEY")
+    if deepgram_key and live:
         enc = "mulaw" if codec == "ulaw" else "linear16"
         url = ("wss://api.deepgram.com/v1/listen?model=nova-3&language=en-US&smart_format=true"
                f"&encoding={enc}&sample_rate=16000&channels=1")
         try:
-            ws = await asyncio.wait_for(_ws_connect(url, {"Authorization": f"Token {DEEPGRAM_KEY}"}), 3)
+            ws = await asyncio.wait_for(_ws_connect(url, {"Authorization": f"Token {deepgram_key}"}), 3)
         except Exception as e:
             print(f"instant transcription unavailable, using Whisper: {e!r}", flush=True)
 
@@ -563,6 +570,129 @@ async def talk(request: Request, authorization: str | None = Header(default=None
 
     return StreamingResponse(send(), media_type="application/octet-stream",
                              headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
+
+
+# ---------- the phone app ----------
+# Everything the iPhone app needs. Same bearer token as the pendant. See docs/APP_SPEC.md.
+@app.get("/v1/app/status")
+def app_status(authorization: str | None = Header(default=None)):
+    check_auth(authorization)
+    import events, integrations, push
+    fw = {}
+    try:
+        fw = json.loads((DATA / "firmware" / "firmware.json").read_text())
+    except (FileNotFoundError, json.JSONDecodeError):
+        pass
+    return {"pendant": _pendant_status or None, "latest_firmware": fw.get("build"),
+            "connections": integrations.status(), "push": push.enabled(),
+            "jobs": [j["title"] for j in events.running_jobs()], "unread": len(events.unread())}
+
+
+@app.get("/v1/settings")
+def get_settings(authorization: str | None = Header(default=None)):
+    check_auth(authorization)
+    import settings
+    return settings.public()
+
+
+@app.put("/v1/settings")
+async def put_settings(request: Request, authorization: str | None = Header(default=None)):
+    check_auth(authorization)
+    import settings
+    try:
+        settings.update(await request.json())
+    except (KeyError, ValueError) as e:
+        raise HTTPException(status_code=400, detail=f"can't change {e}")
+    return settings.public()
+
+
+@app.get("/v1/memory")
+def get_memory(authorization: str | None = Header(default=None)):
+    check_auth(authorization)
+    return {"facts": get_talker().longterm.facts()}
+
+
+@app.put("/v1/memory")
+async def put_memory(request: Request, authorization: str | None = Header(default=None)):
+    """Replace the whole list (the app edits, deletes and reorders, then saves)."""
+    check_auth(authorization)
+    facts = (await request.json()).get("facts")
+    if not isinstance(facts, list):
+        raise HTTPException(status_code=400, detail="send {\"facts\": [...]}")
+    mem = get_talker().longterm
+    with mem.lock:
+        mem._save([" ".join(str(f).split())[:200] for f in facts if str(f).strip()])
+    return {"facts": mem.facts()}
+
+
+@app.get("/v1/alarms")
+def get_alarms(authorization: str | None = Header(default=None)):
+    check_auth(authorization)
+    import events
+    return {"items": events.pending_alarms()}
+
+
+@app.post("/v1/alarms")
+async def add_alarm(request: Request, authorization: str | None = Header(default=None)):
+    """{"kind": "timer", "seconds": 600, "label": "Pizza"} or {"kind": "reminder", "when": "2026-12-09T15:30", "label": "..."}"""
+    check_auth(authorization)
+    import events
+    b = await request.json()
+    if b.get("kind") == "timer":
+        msg = events.set_timer(float(b.get("seconds", 60)), b.get("label", ""))
+    else:
+        msg = events.set_reminder(b.get("when", ""), b.get("label", ""))
+    return {"message": msg, "items": events.pending_alarms()}
+
+
+@app.delete("/v1/alarms/{alarm_id}")
+def delete_alarm(alarm_id: str, authorization: str | None = Header(default=None)):
+    check_auth(authorization)
+    import events
+    events.alarm_done(alarm_id)
+    return {"items": events.pending_alarms()}
+
+
+@app.get("/v1/inbox")
+def get_inbox(authorization: str | None = Header(default=None)):
+    check_auth(authorization)
+    import events
+    return {"items": events.all_inbox(), "jobs": [j["title"] for j in events.running_jobs()]}
+
+
+@app.post("/v1/chat")
+async def chat(request: Request, authorization: str | None = Header(default=None)):
+    """Typed question from the app: {"text": "..."} -> {"answer": "..."} (same brain as the pendant)."""
+    check_auth(authorization)
+    text = ((await request.json()).get("text") or "").strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="text is required")
+    answer = await run_in_threadpool(get_talker().ask_text, text)
+    return {"answer": answer}
+
+
+@app.post("/v1/handoff")
+async def handoff(request: Request, authorization: str | None = Header(default=None)):
+    """Start a background agent job from the app: {"task": "...", "title": "..."}"""
+    check_auth(authorization)
+    b = await request.json()
+    if not (b.get("task") or "").strip():
+        raise HTTPException(status_code=400, detail="task is required")
+    msg = get_talker().run_tool("hand_off", {"task": b["task"], "title": b.get("title") or "Your task"})
+    return {"message": msg}
+
+
+@app.post("/v1/app/register")
+async def app_register(request: Request, authorization: str | None = Header(default=None)):
+    """The app's push token: {"token": "<hex>", "sandbox": false, "name": "Michael's iPhone"}"""
+    check_auth(authorization)
+    import push
+    b = await request.json()
+    try:
+        push.register(b.get("token", ""), bool(b.get("sandbox")), b.get("name", ""))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"ok": True, "push_ready": push.enabled()}
 
 
 FIRMWARE_DIR = DATA / "firmware"

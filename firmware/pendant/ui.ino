@@ -356,6 +356,9 @@ static String sleepLabel() {
   return String(setSleepSec / 60) + " min";
 }
 
+int uiBatteryPct() { return batteryPct; }
+bool uiCharging() { return charging; }
+
 // The line under the orb: the next timer counting down, a job in progress, or the usual hint.
 static String homeHintText(State st) {
   if (st == NO_WIFI) return "Connecting to Wi-Fi...";

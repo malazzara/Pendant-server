@@ -14,6 +14,12 @@ setvar() {   # setvar NAME VALUE
   [[ -n "$2" ]] && echo "$1=$2" >> "$ENV_FILE.tmp"
   mv "$ENV_FILE.tmp" "$ENV_FILE"; chmod 600 "$ENV_FILE"
 }
+setting() {   # setting NAME VALUE: saved through the server (same place the phone app saves to)
+  local body
+  body=$(python3 -c 'import json,sys; print(json.dumps({sys.argv[1]: sys.argv[2]}))' "$1" "$2")
+  curl -fsS -X PUT -H "Authorization: Bearer $(getvar PENDANT_TOKEN)" -H "Content-Type: application/json" \
+    -d "$body" http://127.0.0.1:8000/v1/settings >/dev/null || { echo "The server didn't take that setting. Is it running? (systemctl status pendant)"; exit 1; }
+}
 getvar() { grep "^$1=" "$ENV_FILE" | head -1 | cut -d= -f2- || true; }
 restart() { systemctl restart pendant; sleep 4; }
 api() { curl -fsS -H "Authorization: Bearer $(getvar PENDANT_TOKEN)" "http://127.0.0.1:8000$1"; }
@@ -36,8 +42,7 @@ EOF
     if [[ "$line" != https://* ]]; then echo "  That isn't an https link; skipped."; continue; fi
     urls="${urls:+$urls,}$line"; echo "  Added."
   done
-  setvar CALENDAR_ICS_URLS "$urls"
-  restart
+  setting CALENDAR_ICS_URLS "$urls"
   [[ -n "$urls" ]] && echo "Calendar connected. Try: \"What's on my calendar today?\"" || echo "Calendar disconnected."
 }
 
@@ -52,16 +57,15 @@ For Gmail you need an app password (your normal password won't work):
 EOF
   local addr pass host
   read -rp "Email address: " addr; addr=$(clean "$addr")
-  if [[ -z "$addr" ]]; then setvar EMAIL_ADDRESS ""; setvar EMAIL_APP_PASSWORD ""; restart; echo "Email disconnected."; return; fi
+  if [[ -z "$addr" ]]; then setting EMAIL_ADDRESS ""; setting EMAIL_APP_PASSWORD ""; echo "Email disconnected."; return; fi
   read -rsp "App password (hidden): " pass; echo
   pass=$(clean "$pass" | tr -d ' ')
   host=imap.gmail.com
   case "$addr" in *@outlook.com|*@hotmail.com|*@live.com) host=outlook.office365.com ;; *@yahoo.com) host=imap.mail.yahoo.com ;; *@icloud.com|*@me.com) host=imap.mail.me.com ;; esac
   read -rp "Mail server [$host]: " h; h=$(clean "${h:-}"); host=${h:-$host}
-  setvar EMAIL_ADDRESS "$addr"; setvar EMAIL_APP_PASSWORD "$pass"; setvar EMAIL_IMAP_HOST "$host"
-  restart
+  setting EMAIL_ADDRESS "$addr"; setting EMAIL_APP_PASSWORD "$pass"; setting EMAIL_IMAP_HOST "$host"
   echo "Checking..."
-  if sudo -u pendant env $(grep -E '^(EMAIL_|PENDANT_DATA)' "$ENV_FILE" | xargs) /opt/pendant/venv/bin/python -c \
+  if sudo -u pendant env PENDANT_DATA=/var/lib/pendant /opt/pendant/venv/bin/python -c \
       "import sys; sys.path.insert(0,'/opt/pendant'); import integrations; print(integrations.email_inbox(count=1).splitlines()[0])"; then
     echo "Email connected. Try: \"Any important emails?\""
   else
@@ -121,12 +125,11 @@ Leave the key empty to switch back to the free built-in voice.
 EOF
   local key vid
   read -rsp "API key (hidden): " key; echo; key=$(clean "$key" | tr -d ' ')
-  setvar ELEVENLABS_API_KEY "$key"
+  setting ELEVENLABS_API_KEY "$key"
   if [[ -n "$key" ]]; then
     read -rp "Voice ID [keep current]: " vid; vid=$(clean "${vid:-}" | tr -d ' ')
-    [[ -n "$vid" ]] && setvar ELEVENLABS_VOICE_ID "$vid"
+    [[ -n "$vid" ]] && setting ELEVENLABS_VOICE_ID "$vid"
   fi
-  restart
   if [[ -n "$key" ]]; then echo "Premium voice on. Ask the pendant anything to hear it."; else echo "Back to the built-in voice."; fi
 }
 
@@ -140,20 +143,52 @@ Leave it empty to go back to the built-in transcription.
 EOF
   local key
   read -rsp "API key (hidden): " key; echo; key=$(clean "$key" | tr -d ' ')
-  setvar DEEPGRAM_API_KEY "$key"
-  restart
+  setting DEEPGRAM_API_KEY "$key"
   if [[ -n "$key" ]]; then echo "Instant transcription on."; else echo "Back to built-in transcription."; fi
 }
 
 briefing() {
-  local cur; cur=$(getvar BRIEFING_TIME); cur=${cur:-07:00}
+  local cur; cur=$(api /v1/settings | python3 -c "import sys,json; print(json.load(sys.stdin)['BRIEFING_TIME']['value'] or '07:00')")
   echo
   echo "MORNING BRIEFING: the pendant chimes once at this time; tap it to hear your day."
   read -rp "Time, 24-hour like 06:30 (or \"off\") [$cur]: " t; t=$(clean "${t:-$cur}")
   if [[ "$t" != off && ! "$t" =~ ^[0-2]?[0-9]:[0-5][0-9]$ ]]; then echo "Use a time like 06:30, or off."; return; fi
-  setvar BRIEFING_TIME "$t"
-  restart
+  setting BRIEFING_TIME "$t"
   echo "Briefing: $t"
+}
+
+phoneapp() {
+  echo
+  echo "PAIR THE PHONE APP: in the app, tap \"Scan pairing code\" and point it at this QR code."
+  echo "(It holds your server address and device token. Don't share a screenshot of it.)"
+  echo
+  local payload
+  payload=$(python3 -c 'import json,sys; print(json.dumps({"url": sys.argv[1], "token": sys.argv[2]}))' \
+    "$(getvar PUBLIC_URL)" "$(getvar PENDANT_TOKEN)")
+  qrencode -t ansiutf8 -m 2 "$payload"
+  echo
+  read -rp "Set up push notifications too (finished jobs, morning briefing)? [y/N] " yn
+  [[ "${yn,,}" == y* ]] || return 0
+  cat <<'EOF'
+
+PUSH NOTIFICATIONS
+  1. developer.apple.com > Account > Keys > "+": name it "Pendant", tick
+     "Apple Push Notifications service (APNs)", Continue > Register > Download.
+     You get a file named like AuthKey_ABC123DEFG.p8 (you can only download it once).
+  2. From your Mac, copy it to the server (use your file's real name):
+       scp ~/Downloads/AuthKey_ABC123DEFG.p8 159.223.178.155:/var/lib/pendant/apns.p8
+  3. Then answer below. The Key ID is the 10 characters in the file name.
+     The Team ID is at the top right of developer.apple.com > Account.
+EOF
+  local kid tid bid
+  read -rp "Press Enter once the file is copied... " _
+  if [[ ! -f /var/lib/pendant/apns.p8 ]]; then echo "No /var/lib/pendant/apns.p8 yet. Copy it and run: sudo pendant-connect app"; return 0; fi
+  chown pendant:pendant /var/lib/pendant/apns.p8; chmod 600 /var/lib/pendant/apns.p8
+  read -rp "Key ID: " kid; read -rp "Team ID: " tid
+  read -rp "App bundle ID [com.lazzara.pendant]: " bid; bid=${bid:-com.lazzara.pendant}
+  setting APNS_KEY_ID "$(clean "$kid" | tr -d ' ')"; setting APNS_TEAM_ID "$(clean "$tid" | tr -d ' ')"
+  setting APNS_BUNDLE_ID "$(clean "$bid" | tr -d ' ')"
+  echo "Push is set up. Open the app once and allow notifications."
 }
 
 show() {
@@ -170,14 +205,14 @@ if q: print('  QuickBooks:', ', '.join(q))"
 }
 
 case "${1:-}" in
-  calendar) calendar ;; email) mail ;; voice) voice ;; transcription) transcribe ;; briefing) briefing ;; quickbooks) quickbooks ;; status) show ;;
+  calendar) calendar ;; email) mail ;; voice) voice ;; transcription) transcribe ;; briefing) briefing ;; app) phoneapp ;; quickbooks) quickbooks ;; status) show ;;
   *)
     show
     echo
     echo "What do you want to connect?"
     echo "  1) Calendar   2) Email   3) Premium voice   4) Instant transcription"
-    echo "  5) Morning briefing time   6) Quit"
-    read -rp "Choose 1-6: " c
-    case "$c" in 1) calendar ;; 2) mail ;; 3) voice ;; 4) transcribe ;; 5) briefing ;; *) exit 0 ;; esac
+    echo "  5) Morning briefing time   6) Pair the phone app   7) Quit"
+    read -rp "Choose 1-7: " c
+    case "$c" in 1) calendar ;; 2) mail ;; 3) voice ;; 4) transcribe ;; 5) briefing ;; 6) phoneapp ;; *) exit 0 ;; esac
     show ;;
 esac

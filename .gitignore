@@ -2,3 +2,7 @@ __pycache__/
 *.pyc
 firmware/pendant/config.h
 firmware/pendant/build_info.h
+ios/*.xcodeproj/
+ios/build/
+ios/DerivedData/
+*.p8

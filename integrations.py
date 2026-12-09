@@ -35,7 +35,8 @@ TZ = ZoneInfo(OWNER_TZ)
 
 
 def _env(name: str) -> str:
-    return os.environ.get(name, "").strip()
+    import settings   # app-editable settings win over pendant.env
+    return settings.get(name)
 
 
 # ---------------- calendar (private iCal links) ----------------

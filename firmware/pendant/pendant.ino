@@ -658,7 +658,10 @@ void dismissAlert() {   // called by the screen
 void fetchEvents() {
   WiFiClientSecure client;
   HTTPClient http;
-  beginRequest(http, client, "/v1/events");
+  // tell the server how the pendant is doing (the phone app shows it)
+  String path = String("/v1/events?fw=") + FW_BUILD + "&bat=" + uiBatteryPct() + "&chg=" + (uiCharging() ? 1 : 0) +
+                "&away=" + (awayMode ? 1 : 0) + "&rssi=" + WiFi.RSSI();
+  beginRequest(http, client, path);
   http.setTimeout(10000);
   int code = http.GET();
   String body = code == 200 ? http.getString() : "";
