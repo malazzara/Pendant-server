@@ -464,6 +464,7 @@ static void touchCb(lv_indev_drv_t *drv, lv_indev_data_t *data) {
   data->point.y = lastY;
   data->state = LV_INDEV_STATE_REL;
 
+  if (down && alertRinging) alertRinging = false;   // any touch silences the chime
   if (screenOff || swallowTouch) {   // the first touch only wakes the screen
     if (down) { wakeScreen(); swallowTouch = true; }
     else swallowTouch = false;
@@ -490,7 +491,7 @@ static void touchCb(lv_indev_drv_t *drv, lv_indev_data_t *data) {
     else if (!gestureBlocked) {
       int dx = lastX - px0, dy = lastY - py0;
       if (max(abs(dx), abs(dy)) >= 50) pendingSwipe = abs(dy) > abs(dx) ? (dy > 0 ? 2 : 1) : (dx > 0 ? 4 : 3);
-      else if (millis() - pressT0 < 400) pendingTap = true;
+      else if (millis() - pressT0 < 400 || cur == S_ALERT) pendingTap = true;
     }
     gestureBlocked = false;
   }
@@ -1029,6 +1030,7 @@ void uiLoop() {
     enterScreen(S_ALERT);
   }
   if (cur == S_ALERT && !alertKind && !wantSpeakInbox && state == IDLE) go(S_HOME, LV_SCR_LOAD_ANIM_FADE_ON);
+  if (alertRinging && cur != S_ALERT && seenAlert == alertEpoch) alertRinging = false;
 
   // follow the audio/network task
   State st = state;
@@ -1120,16 +1122,22 @@ void uiLoop() {
   }
 
   // screen sleep (the charging screen stays up while plugged in)
-  bool idle = (st == IDLE || st == NO_WIFI) && !portalActive && !pressing;
+  static uint32_t alertShownAt = 0;
+  static uint32_t lastAlertSeen = 0;
+  if (alertEpoch != lastAlertSeen && cur == S_ALERT) { lastAlertSeen = alertEpoch; alertShownAt = now; }
+  bool alertFresh = alertKind && now - alertShownAt < 120000;
+  bool idle = (st == IDLE || st == NO_WIFI) && !portalActive && !pressing && !alertFresh;
   if (idle && setSleepSec > 0 && !screenOff && now - lastActivity > (uint32_t)setSleepSec * 1000) {
-    if (pluggedIn && cur != S_CHARGING) {
+    if (pluggedIn && cur != S_CHARGING && !alertKind) {
       go(S_CHARGING, LV_SCR_LOAD_ANIM_FADE_ON);
       lastActivity = now;
-    } else if (!pluggedIn) {
+    } else if (!pluggedIn || alertKind) {
       screenOff = true;
+      alertRinging = false;
       panel->setBrightness(0);
       WiFi.setSleep(true);    // let the radio doze between beacons: a big battery saver
-      if (cur != S_HOME) { cur = S_HOME; lv_scr_load(scr[S_HOME]); orbForScreen(S_HOME); }
+      // an unanswered alert stays put, so it's there when you wake the screen
+      if (cur != S_HOME && !(cur == S_ALERT && alertKind)) { cur = S_HOME; lv_scr_load(scr[S_HOME]); orbForScreen(S_HOME); }
     }
   }
 }

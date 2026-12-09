@@ -822,9 +822,10 @@ void audioTask(void *) {
     if (wantSpeakInbox) { wantSpeakInbox = false; speakInbox(); }
     // ring every few seconds for up to a minute, while nothing else is using the speaker
     static uint32_t lastChime = 0, ringStart = 0, lastEpoch = 0;
-    if (alertEpoch != lastEpoch) { lastEpoch = alertEpoch; ringStart = millis(); lastChime = 0; }
+    static int chimes = 0;
+    if (alertEpoch != lastEpoch) { lastEpoch = alertEpoch; ringStart = millis(); lastChime = 0; chimes = 0; }
     if (alertRinging && state == IDLE && millis() - lastChime > 3000) {
-      if (millis() - ringStart > 60000) alertRinging = false;
+      if (millis() - ringStart > 45000 || ++chimes > 12) alertRinging = false;   // never more than ~45 s
       else {
         playChime();
         lastChime = millis();
