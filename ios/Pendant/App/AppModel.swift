@@ -38,9 +38,16 @@ final class AppModel {
 
     static func launch() -> AppModel {
         #if DEBUG
-        if ProcessInfo.processInfo.arguments.contains("-demo") { return AppModel(demo: true) }
-        #endif
+        // Simulator helpers: `-demo` uses sample data, `-tab ask|timers|memory|settings` opens a tab.
+        let args = ProcessInfo.processInfo.arguments
+        let model = AppModel(demo: args.contains("-demo"))
+        if let i = args.firstIndex(of: "-tab"), i + 1 < args.count {
+            model.selectedTab = ["ask": .ask, "timers": .timers, "memory": .memory, "settings": .settings][args[i + 1]] ?? .home
+        }
+        return model
+        #else
         return AppModel()
+        #endif
     }
 
     // MARK: pairing

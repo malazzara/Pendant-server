@@ -1,8 +1,10 @@
 import SwiftUI
+import UserNotifications
 
 /// Pairing on first launch, the tabs after that.
 struct RootView: View {
     @Environment(AppModel.self) private var app
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         Group {
@@ -15,20 +17,11 @@ struct RootView: View {
             }
         }
         .animation(.easeInOut(duration: 0.4), value: app.isPaired)
-    }
-}
-
-struct MainTabView: View {
-    @Environment(AppModel.self) private var app
-
-    var body: some View {
-        @Bindable var app = app
-        TabView(selection: $app.selectedTab) {
-            Tab("Home", systemImage: "circle.circle.fill", value: .home) { HomeView() }
-            Tab("Ask", systemImage: "bubble.left.and.text.bubble.right.fill", value: .ask) { AskView() }
-            Tab("Timers", systemImage: "timer", value: .timers) { TimersView() }
-            Tab("Memory", systemImage: "brain", value: .memory) { MemoryView() }
-            Tab("Settings", systemImage: "gearshape.fill", value: .settings) { SettingsView() }
+        .onChange(of: scenePhase) {
+            guard scenePhase == .active, app.isPaired else { return }
+            // Back in front: clear the badge and refresh what Home shows.
+            UNUserNotificationCenter.current().setBadgeCount(0)
+            app.refreshToken += 1
         }
     }
 }
