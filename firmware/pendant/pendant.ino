@@ -952,7 +952,10 @@ button{background:#2f7de1;border:0;font-weight:600}.row{display:flex;justify-con
 
 void handleRoot() {
   String h = FPSTR(PAGE_HEAD);
-  h += "<h1>Pendant Wi-Fi</h1><form method='POST' action='/save'>";
+  h += "<h1>Pendant Wi-Fi</h1>";
+  h += "<p class='note'>Don't see your network? The pendant only uses 2.4 GHz Wi-Fi, and networks that need "
+       "a username or a sign-in page won't work. Turn on 2.4 GHz in your router, or use your phone's hotspot.</p>";
+  h += "<form method='POST' action='/save'>";
   h += "<select name='ssid'>" + scanOptions + "<option value=''>Other (type it below)</option></select>";
   h += "<input name='other' placeholder='Network name (only if not listed)' autocapitalize='none' autocorrect='off'>";
   h += "<input name='pass' type='password' placeholder='Password (leave blank if none)'>";
