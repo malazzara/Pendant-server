@@ -26,7 +26,7 @@ struct MainTabView: View {
         TabView(selection: $app.selectedTab) {
             Tab("Home", systemImage: "circle.circle.fill", value: .home) { HomeView() }
             Tab("Ask", systemImage: "bubble.left.and.text.bubble.right.fill", value: .ask) { AskView() }
-            Tab("Timers", systemImage: "timer", value: .timers) { Text("Timers") }
+            Tab("Timers", systemImage: "timer", value: .timers) { TimersView() }
             Tab("Memory", systemImage: "brain", value: .memory) { Text("Memory") }
             Tab("Settings", systemImage: "gearshape.fill", value: .settings) { Text("Settings") }
         }
