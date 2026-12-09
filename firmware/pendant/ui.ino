@@ -25,7 +25,7 @@ LV_IMG_DECLARE(orb_blue);
 #define ICON_BACK     "\xEF\x81\x93"
 
 #ifndef LCD_SPI_HZ
-#define LCD_SPI_HZ 40000000   // screen link speed (test 80 MHz with: SPI80=1 bash firmware/flash.sh)
+#define LCD_SPI_HZ 80000000   // screen link speed: 80 MHz tested clean on Michael's board (was 40)
 #endif
 #define COL_TEXT   0xF2F2F2
 #define COL_SOFT   0xB4B4BA
