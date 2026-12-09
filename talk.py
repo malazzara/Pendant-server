@@ -22,6 +22,8 @@ from zoneinfo import ZoneInfo
 import numpy as np
 
 import events
+import integrations
+from memory import Memory
 
 ANTHROPIC_MODEL = os.environ.get("ANTHROPIC_MODEL", "claude-haiku-5-5")
 OWNER_LOCATION = os.environ.get("OWNER_LOCATION", "Jacksonville, North Carolina")
@@ -156,6 +158,7 @@ class Talker:
         self._voice = None
         self._voice_lock = threading.Lock()
         self.memory: list[dict] = []
+        self.longterm = Memory(notes_dir.parent / "memory.md")
         self.last_used = 0.0
         self.lock = threading.Lock()  # one conversation at a time
 
@@ -199,6 +202,13 @@ class Talker:
                 for f in sorted(self.notes_dir.glob("*.md")):
                     parts.append(f"## {f.stem}\n{f.read_text(errors='replace').strip()}")
                 return "\n\n".join(parts) or "No notes saved yet."
+            if name == "calendar":
+                return integrations.calendar_events(args.get("start_day", ""), args.get("days", 1))
+            if name == "email_inbox":
+                return integrations.email_inbox(args.get("search", ""), args.get("count", 8), args.get("unread_only", True))
+            if name == "quickbooks_report":
+                return integrations.quickbooks_report(args.get("report", ""), args.get("start", ""),
+                                                      args.get("end", ""), args.get("company", ""))
             if name == "set_timer":
                 return events.set_timer(args.get("seconds", 60), args.get("label", ""))
             if name == "set_reminder":
@@ -210,7 +220,7 @@ class Talker:
             if name == "hand_off":
                 now = datetime.now(ZoneInfo(OWNER_TZ))
                 ctx = (f"Right now it is {now.strftime('%A, %B %-d, %Y, %-I:%M %p')}. The owner is in {OWNER_LOCATION}. "
-                       "Save anything worth keeping as a file in the jobs/ folder.")
+                       "Save anything worth keeping as a file in the jobs/ folder.\n" + self.longterm.as_prompt())
                 title = (args.get("title") or "Your task").strip()
                 events.start_job(args.get("task", ""), title, self.notes_dir.parent, ctx)
                 return f"Started '{title}' in the background. Tell the owner you're on it."
@@ -220,8 +230,38 @@ class Talker:
 
     def system_prompt(self) -> str:
         now = datetime.now(ZoneInfo(OWNER_TZ))
-        return (VOICE_RULES + f"\n\nRight now it is {now.strftime('%A, %B %-d, %Y, %-I:%M %p')}. "
-                f"The owner is in {OWNER_LOCATION}; assume that location unless they name another.")
+        p = (VOICE_RULES + f"\n\nRight now it is {now.strftime('%A, %B %-d, %Y, %-I:%M %p')}. "
+             f"The owner is in {OWNER_LOCATION}; assume that location unless they name another.")
+        if integrations.qbo_enabled():
+            p += "\nConnected QuickBooks companies: " + ", ".join(integrations.qbo_companies()) + "."
+        mem = self.longterm.as_prompt()
+        return p + ("\n\n" + mem if mem else "")
+
+    def tools(self) -> list:
+        """Built-in tools plus whichever of the owner's accounts are connected."""
+        t = list(TOOLS)
+        if integrations.calendar_enabled():
+            t.append({"name": "calendar", "description": "The owner's calendar (read-only). Use for schedule questions: "
+                      "'what's on today', 'am I free Thursday', 'when is my next meeting'.",
+                      "input_schema": {"type": "object", "properties": {
+                          "start_day": {"type": "string", "description": "YYYY-MM-DD, default today"},
+                          "days": {"type": "integer", "description": "How many days to cover, default 1"}}}})
+        if integrations.email_enabled():
+            t.append({"name": "email_inbox", "description": "Read the owner's email inbox (read-only; can't send). "
+                      "Summarize briefly: who it's from and what they want.",
+                      "input_schema": {"type": "object", "properties": {
+                          "search": {"type": "string", "description": "Optional sender or subject words"},
+                          "count": {"type": "integer", "description": "How many, default 8"},
+                          "unread_only": {"type": "boolean", "description": "Default true"}}}})
+        if integrations.qbo_enabled():
+            t.append({"name": "quickbooks_report", "description": "Read-only QuickBooks reports for the owner's "
+                      "companies: sales, profit, expenses, cash, who owes money. Say amounts in round, spoken terms.",
+                      "input_schema": {"type": "object", "required": ["report"], "properties": {
+                          "report": {"type": "string", "enum": list(integrations.REPORTS)},
+                          "start": {"type": "string", "description": "YYYY-MM-DD, default first of this month"},
+                          "end": {"type": "string", "description": "YYYY-MM-DD, default today"},
+                          "company": {"type": "string", "description": "Part of the company name, if more than one"}}}})
+        return t
 
     # ---------- the pipeline ----------
     def stream(self, wav_path: pathlib.Path, codec: str = "pcm"):
@@ -258,6 +298,7 @@ class Talker:
                 with self.lock:
                     answer = self._ask(question, sentences)
                 self.log_exchange(question, answer)
+                self.longterm.learn_async(question, answer)
         except Exception as e:
             print(f"talk error: {e!r}", flush=True)
             msg = "I couldn't reach Claude." if "auth" not in repr(e).lower() else "The Claude API key isn't working."
@@ -275,7 +316,7 @@ class Talker:
             self.memory = []  # a new conversation after 30 quiet minutes
         self.last_used = time.time()
         messages = list(self.memory) + [{"role": "user", "content": question}]
-        tools = TOOLS + [{
+        tools = self.tools() + [{
             "type": "web_search_20250305", "name": "web_search", "max_uses": WEB_SEARCHES_PER_QUESTION,
             "user_location": {"type": "approximate", "city": OWNER_CITY, "region": OWNER_REGION,
                               "country": "US", "timezone": OWNER_TZ},

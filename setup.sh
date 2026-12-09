@@ -43,11 +43,12 @@ npm install -g @anthropic-ai/claude-code >/dev/null
 echo "==> Creating service user and folders"
 id pendant &>/dev/null || useradd --system --home-dir "$DATA_DIR" --create-home --shell /bin/bash pendant
 mkdir -p "$APP_DIR" "$DATA_DIR/voices" "$DATA_DIR/workspace/notes" /etc/pendant
-cp "$SRC_DIR/app.py" "$SRC_DIR/talk.py" "$SRC_DIR/events.py" "$SRC_DIR/workspace-tools/weather.py" "$APP_DIR/"
+cp "$SRC_DIR/app.py" "$SRC_DIR/talk.py" "$SRC_DIR/events.py" "$SRC_DIR/memory.py" "$SRC_DIR/integrations.py" "$SRC_DIR/workspace-tools/weather.py" "$APP_DIR/"
 cp "$SRC_DIR/workspace-CLAUDE.md" "$DATA_DIR/workspace/CLAUDE.md"
 install -m 755 "$SRC_DIR/pendant-login.sh" /usr/local/bin/pendant-login
 install -m 755 "$SRC_DIR/pendant-apikey.sh" /usr/local/bin/pendant-apikey
 install -m 755 "$SRC_DIR/pendant-newtoken.sh" /usr/local/bin/pendant-newtoken
+install -m 755 "$SRC_DIR/pendant-connect.sh" /usr/local/bin/pendant-connect
 install -m 755 "$SRC_DIR/firmware/build-server.sh" /usr/local/bin/pendant-update
 mkdir -p "$DATA_DIR/workspace/tools"
 cp "$SRC_DIR/workspace-tools/"*.py "$DATA_DIR/workspace/tools/"
@@ -56,7 +57,7 @@ chown -R pendant:pendant "$DATA_DIR"
 echo "==> Installing Python packages (takes a few minutes)"
 [[ -d "$APP_DIR/venv" ]] || python3 -m venv "$APP_DIR/venv"
 "$APP_DIR/venv/bin/pip" install -q --upgrade pip
-"$APP_DIR/venv/bin/pip" install -q fastapi "uvicorn[standard]" faster-whisper piper-tts anthropic numpy
+"$APP_DIR/venv/bin/pip" install -q fastapi "uvicorn[standard]" faster-whisper piper-tts anthropic numpy httpx icalendar recurring-ical-events
 
 echo "==> Downloading the voice and speech-recognition models"
 sudo -u pendant "$APP_DIR/venv/bin/python" -m piper_tts.download_voices --download-dir "$DATA_DIR/voices" "$VOICE"
@@ -74,6 +75,7 @@ SESSION_IDLE_MIN=30
 CLAUDE_CODE_OAUTH_TOKEN=
 EOF
 fi
+grep -q '^PUBLIC_URL=' "$ENV_FILE" || echo "PUBLIC_URL=https://$DOMAIN" >> "$ENV_FILE"
 chmod 600 "$ENV_FILE"
 
 echo "==> Setting up the background service"
@@ -126,5 +128,6 @@ cat <<EOF
  Claude API key (fast voice answers):  sudo pendant-apikey
  Claude plan (optional, for slow deep-work requests):  sudo pendant-login
  Build firmware for wireless updates:  sudo pendant-update
+ Connect calendar, email, QuickBooks:  sudo pendant-connect
 ============================================================
 EOF

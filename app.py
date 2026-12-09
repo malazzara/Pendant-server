@@ -407,6 +407,40 @@ def speak_item(request: Request, authorization: str | None = Header(default=None
                              headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
 
 
+@app.get("/v1/connections")
+def connections(authorization: str | None = Header(default=None)):
+    check_auth(authorization)
+    import integrations
+    return integrations.status()
+
+
+@app.get("/v1/quickbooks/link")
+def quickbooks_link(authorization: str | None = Header(default=None)):
+    """For pendant-connect: a one-time link that connects a QuickBooks company."""
+    check_auth(authorization)
+    import integrations
+    if not (os.environ.get("QBO_CLIENT_ID") and os.environ.get("QBO_CLIENT_SECRET")):
+        raise HTTPException(status_code=400, detail="QuickBooks app keys aren't set yet")
+    return {"url": integrations.qbo_link_url(), "redirect_uri": integrations.qbo_redirect_uri()}
+
+
+@app.get("/oauth/quickbooks")
+def quickbooks_callback(code: str = "", state: str = "", realmId: str = "", error: str = ""):
+    """Intuit sends your browser here after you approve. Protected by the one-time state value."""
+    from fastapi.responses import HTMLResponse
+    import html
+    import integrations
+    page = "<html><body style='font-family:system-ui;background:#111;color:#eee;padding:40px'><h2>{}</h2><p>{}</p></body></html>"
+    if error or not (code and state and realmId):
+        return HTMLResponse(page.format("Not connected", html.escape(error or "Missing details from Intuit.")), 400)
+    try:
+        name = integrations.qbo_finish(code, state, realmId)
+    except Exception as e:
+        return HTMLResponse(page.format("Not connected", html.escape(str(e))), 400)
+    return HTMLResponse(page.format(f"Connected {html.escape(name)}",
+                                    "You can close this page. Ask your pendant about it any time."))
+
+
 @app.get("/v1/notes")
 def notes(authorization: str | None = Header(default=None)):
     check_auth(authorization)
