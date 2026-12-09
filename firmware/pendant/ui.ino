@@ -44,10 +44,10 @@ static lv_disp_drv_t dispDrv;
 static lv_indev_drv_t indevDrv;
 
 // widgets that change after they are built
-static lv_obj_t *homeStatus, *homeTime, *homeDate, *homeHint, *homeOrb;
-static lv_obj_t *listenOrb, *ripple1, *ripple2;
-static lv_obj_t *thinkOrb, *thinkSub;
-static lv_obj_t *speakOrb, *speakQ, *speakA, *speakBox;
+static lv_obj_t *homeStatus, *homeTime, *homeDate, *homeHint;
+static lv_obj_t *ripple1, *ripple2;
+static lv_obj_t *thinkSub;
+static lv_obj_t *speakQ, *speakA, *speakBox;
 static lv_obj_t *quickStatus, *tileBtn[4], *tileIcon[4], *tileLabel[4], *volSlider, *briSlider;
 static lv_obj_t *setWifiVal, *setSleepVal, *setServerVal, *setAboutVal, *setSoftwareVal;
 static lv_obj_t *updatePctLabel;
@@ -167,6 +167,116 @@ static lv_obj_t *mkRipple(lv_obj_t *p, int delayMs) {
   return r;
 }
 
+// ---------------- the morphing orb ----------------
+// One orb, drawn above every screen, that glides, resizes and cross-fades its color as the
+// pendant goes home (teal) -> listening (coral) -> thinking (amber) -> speaking (blue).
+struct OrbLook { const lv_img_dsc_t *img; int d, cy, pulseLo, pulseHi, pulseMs; };
+enum { LOOK_NONE = -1, LOOK_HOME, LOOK_LISTEN, LOOK_THINK, LOOK_SPEAK };
+static const OrbLook LOOKS[] = {
+  { &orb_teal, 108, 307, 108, 115, 2000 },    // home: slow breathing
+  { &orb_coral, 196, LISTEN_CY, 0, 0, 0 },    // listening: follows your voice
+  { &orb_amber, 150, 173, 135, 162, 700 },    // thinking: quick pulse
+  { &orb_blue, 64, 84, 62, 72, 350 },         // speaking: small, lively
+};
+static lv_obj_t *morphImg[2];
+static int morphFront = 0;
+static const lv_img_dsc_t *morphSrc = nullptr;
+static int morphD = 108, morphCy = 307;          // where the orb is right now
+static int fromD, fromCy, toD, toCy;
+static const OrbLook *morphLook = nullptr;
+static bool morphMoving = false, morphShown = false;
+static int morphPosToken;                        // the animation's handle
+
+static void orbPlace(lv_obj_t *o, int d, int cy) {
+  lv_img_set_zoom(o, orbZoom(d));
+  lv_obj_align(o, LV_ALIGN_TOP_MID, 0, cy - 140);
+}
+
+static void opaExec(void *o, int32_t v) { lv_obj_set_style_img_opa((lv_obj_t *)o, (lv_opa_t)v, 0); }
+
+static void morphPosExec(void *, int32_t v) {   // v: 0..1000
+  morphD = fromD + (toD - fromD) * v / 1000;
+  morphCy = fromCy + (toCy - fromCy) * v / 1000;
+  orbPlace(morphImg[0], morphD, morphCy);
+  orbPlace(morphImg[1], morphD, morphCy);
+}
+
+static void morphDone(lv_anim_t *) {
+  morphMoving = false;
+  if (morphLook && morphLook->pulseMs) loopZoom(morphImg[morphFront], orbZoom(morphLook->pulseLo), orbZoom(morphLook->pulseHi), morphLook->pulseMs);
+}
+
+static void fadeTo(lv_obj_t *o, int to, int ms) {
+  lv_anim_del(o, opaExec);
+  lv_anim_t a;
+  lv_anim_init(&a);
+  lv_anim_set_var(&a, o);
+  lv_anim_set_exec_cb(&a, opaExec);
+  lv_anim_set_values(&a, lv_obj_get_style_img_opa(o, 0), to);
+  lv_anim_set_time(&a, ms);
+  lv_anim_set_path_cb(&a, lv_anim_path_ease_in_out);
+  lv_anim_start(&a);
+}
+
+static void morphTo(int lookIdx) {
+  const OrbLook *look = lookIdx < 0 ? nullptr : &LOOKS[lookIdx];
+  lv_anim_del(morphImg[0], zoomExec);
+  lv_anim_del(morphImg[1], zoomExec);
+  lv_anim_del(&morphPosToken, morphPosExec);
+  morphLook = look;
+  if (!look) {   // a screen without the orb: fade it away
+    fadeTo(morphImg[0], 0, 200); fadeTo(morphImg[1], 0, 200);
+    morphShown = false; morphMoving = false;
+    return;
+  }
+  if (!morphShown) {   // coming back: appear in place
+    morphD = look->d; morphCy = look->cy;
+    orbPlace(morphImg[0], morphD, morphCy); orbPlace(morphImg[1], morphD, morphCy);
+  }
+  if (look->img != morphSrc || !morphShown) {   // cross-fade to the new color
+    int back = 1 - morphFront;
+    lv_img_set_src(morphImg[back], look->img);
+    lv_obj_set_style_img_opa(morphImg[back], 0, 0);
+    fadeTo(morphImg[back], 255, morphShown ? 420 : 250);
+    fadeTo(morphImg[morphFront], 0, 420);
+    morphFront = back;
+    morphSrc = look->img;
+  }
+  morphShown = true;
+  fromD = morphD; fromCy = morphCy; toD = look->d; toCy = look->cy;
+  morphMoving = true;
+  lv_anim_t a;
+  lv_anim_init(&a);
+  lv_anim_set_var(&a, &morphPosToken);
+  lv_anim_set_exec_cb(&a, morphPosExec);
+  lv_anim_set_values(&a, 0, 1000);
+  lv_anim_set_time(&a, (fromD == toD && fromCy == toCy) ? 1 : 480);
+  lv_anim_set_path_cb(&a, lv_anim_path_ease_in_out);
+  lv_anim_set_ready_cb(&a, morphDone);
+  lv_anim_start(&a);
+}
+
+static void initMorphOrb() {
+  for (int i = 0; i < 2; i++) {
+    morphImg[i] = lv_img_create(lv_layer_top());
+    lv_img_set_src(morphImg[i], &orb_teal);
+    lv_img_set_antialias(morphImg[i], true);
+    lv_obj_clear_flag(morphImg[i], LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_style_img_opa(morphImg[i], 0, 0);
+    orbPlace(morphImg[i], morphD, morphCy);
+  }
+}
+
+static void orbForScreen(Scr s) {
+  switch (s) {
+    case S_HOME:   morphTo(LOOK_HOME); break;
+    case S_LISTEN: morphTo(LOOK_LISTEN); break;
+    case S_THINK:  morphTo(LOOK_THINK); break;
+    case S_SPEAK:  morphTo(LOOK_SPEAK); break;
+    default:       morphTo(LOOK_NONE); break;
+  }
+}
+
 static lv_obj_t *mkScrollList(lv_obj_t *p, int y, int w, int h) {
   lv_obj_t *l = mkBox(p);
   lv_obj_set_size(l, w, h);
@@ -275,6 +385,7 @@ static void go(Scr s, lv_scr_load_anim_t anim) {
   if (s == cur) return;
   cur = s;
   enterScreen(s);
+  orbForScreen(s);
   lv_scr_load_anim(scr[s], anim, 220, 0, false);
 }
 
@@ -284,6 +395,13 @@ static void startTalk() {
     errorText = "The microphone is off. Swipe down to turn it on.";
     xSemaphoreGive(dataLock);
     state = SHOW_ERROR;
+    return;
+  }
+  if (state == SPEAKING && recStereo) {   // interrupt: stop the answer and listen right away
+    talkHeld = true;
+    bargeIn = true;
+    stopPlayback = true;
+    state = LISTENING;
     return;
   }
   if ((state == IDLE || state == SHOW_ERROR) && recStereo) {
@@ -361,7 +479,7 @@ static void touchCb(lv_indev_drv_t *drv, lv_indev_data_t *data) {
     data->point.x = lastX;
     data->point.y = lastY;
     data->state = LV_INDEV_STATE_PR;
-    if (!holdStarted && cur == S_HOME && millis() - pressT0 > 380 && abs(lastX - px0) < 18 && abs(lastY - py0) < 18) {
+    if (!holdStarted && (cur == S_HOME || cur == S_SPEAK) && millis() - pressT0 > 380 && abs(lastX - px0) < 18 && abs(lastY - py0) < 18) {
       holdStarted = true;
       startTalk();
     }
@@ -380,8 +498,6 @@ static void touchCb(lv_indev_drv_t *drv, lv_indev_data_t *data) {
 // ---------------- screens ----------------
 static void buildHome() {
   lv_obj_t *s = scr[S_HOME] = newScreen();
-  homeOrb = mkOrb(s, &orb_teal, 108, 307);
-  loopZoom(homeOrb, orbZoom(108), orbZoom(115), 2000);
   mkPill(s, 34);
   homeStatus = mkCentered(s, "", &font_inter_15, COL_DIM, 52, 300);
   homeTime = mkCentered(s, "--:--", &font_clock_104, COL_TEXT, 80, 400);
@@ -394,15 +510,12 @@ static void buildListen() {
   lv_obj_t *s = scr[S_LISTEN] = newScreen();
   ripple1 = mkRipple(s, 0);
   ripple2 = mkRipple(s, 800);
-  listenOrb = mkOrb(s, &orb_coral, 196, LISTEN_CY);
   mkCentered(s, "Listening", &font_inter_24, COL_TEXT, 324, 300);
   mkCentered(s, "Let go to send", &font_inter_15, COL_DIM, 362, 300);
 }
 
 static void buildThink() {
   lv_obj_t *s = scr[S_THINK] = newScreen();
-  thinkOrb = mkOrb(s, &orb_amber, 150, 173);
-  loopZoom(thinkOrb, orbZoom(135), orbZoom(162), 700);
   mkCentered(s, "Thinking", &font_inter_24, COL_TEXT, 284, 300);
   thinkSub = mkCentered(s, "", &font_inter_15, COL_DIM, 322, 300);
   lv_label_set_long_mode(thinkSub, LV_LABEL_LONG_DOT);
@@ -412,8 +525,6 @@ static void buildThink() {
 
 static void buildSpeak() {
   lv_obj_t *s = scr[S_SPEAK] = newScreen();
-  speakOrb = mkOrb(s, &orb_blue, 64, 84);
-  loopZoom(speakOrb, orbZoom(62), orbZoom(72), 350);
   speakQ = mkCentered(s, "", &font_inter_15, COL_DIMMER, 130, 290);
   lv_label_set_long_mode(speakQ, LV_LABEL_LONG_DOT);
   lv_obj_set_height(speakQ, 20);
@@ -858,6 +969,8 @@ void uiInit() {
   buildWifi(); buildSetup(); buildHistory(); buildDetail(); buildNotes(); buildCharging(); buildMessage(); buildUpdate(); buildAlert();
   lv_scr_load(scr[S_HOME]);
   cur = S_HOME;
+  initMorphOrb();
+  orbForScreen(S_HOME);
   lastActivity = millis();
   lv_timer_handler();
 }
@@ -896,7 +1009,7 @@ void uiLoop() {
   if (pendingSwipe) { int d = pendingSwipe; pendingSwipe = 0; handleSwipe(d); }
   if (pendingTap) {
     pendingTap = false;
-    if (cur == S_SPEAK) stopPlayback = true;
+    if (cur == S_SPEAK || cur == S_THINK) stopPlayback = true;   // tap to stop (or cancel)
     else if (cur == S_MESSAGE) { state = IDLE; go(S_HOME, LV_SCR_LOAD_ANIM_FADE_ON); }
     else if (cur == S_CHARGING) go(S_HOME, LV_SCR_LOAD_ANIM_FADE_ON);
     else if (cur == S_ALERT) {
@@ -962,7 +1075,7 @@ void uiLoop() {
   // the listening orb follows your voice
   if (cur == S_LISTEN) {
     levelSmooth = levelSmooth * 0.7f + micLevel * 0.3f;
-    lv_img_set_zoom(listenOrb, orbZoom(186 + (int)(levelSmooth * 46)));
+    if (!morphMoving) lv_img_set_zoom(morphImg[morphFront], orbZoom(186 + (int)(levelSmooth * 46)));
   }
 
   // once a second: clock, battery, status text
@@ -1013,7 +1126,7 @@ void uiLoop() {
     } else if (!pluggedIn) {
       screenOff = true;
       panel->setBrightness(0);
-      if (cur != S_HOME) { cur = S_HOME; lv_scr_load(scr[S_HOME]); }
+      if (cur != S_HOME) { cur = S_HOME; lv_scr_load(scr[S_HOME]); orbForScreen(S_HOME); }
     }
   }
 }

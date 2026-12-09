@@ -447,24 +447,110 @@ def notes(authorization: str | None = Header(default=None)):
     return {"items": read_notes()}
 
 
+DEEPGRAM_KEY = os.environ.get("DEEPGRAM_API_KEY", "")
+
+
+async def _ws_connect(url: str, headers: dict):
+    import websockets
+    try:
+        return await websockets.connect(url, additional_headers=headers, max_size=None)
+    except TypeError:   # older websockets releases
+        return await websockets.connect(url, extra_headers=headers, max_size=None)
+
+
+async def receive_audio(request: Request, codec: str, live: bool):
+    """Read the upload as it arrives. With a Deepgram key and a live (raw) stream, the audio
+    is transcribed while you talk, so the words are ready the moment you let go.
+    Returns (audio bytes, transcript or None if instant transcription wasn't used)."""
+    import asyncio
+    body = bytearray()
+    ws = None
+    finals: list[str] = []
+    reader = None
+    if DEEPGRAM_KEY and live:
+        enc = "mulaw" if codec == "ulaw" else "linear16"
+        url = ("wss://api.deepgram.com/v1/listen?model=nova-3&language=en-US&smart_format=true"
+               f"&encoding={enc}&sample_rate=16000&channels=1")
+        try:
+            ws = await asyncio.wait_for(_ws_connect(url, {"Authorization": f"Token {DEEPGRAM_KEY}"}), 3)
+        except Exception as e:
+            print(f"instant transcription unavailable, using Whisper: {e!r}", flush=True)
+
+        async def read_results():
+            async for msg in ws:
+                try:
+                    d = json.loads(msg)
+                except (TypeError, ValueError):
+                    continue
+                if d.get("type") == "Results" and d.get("is_final"):
+                    t = d["channel"]["alternatives"][0].get("transcript", "")
+                    if t:
+                        finals.append(t)
+        if ws:
+            reader = asyncio.create_task(read_results())
+
+    async for chunk in request.stream():
+        body += chunk
+        if len(body) > MAX_AUDIO_BYTES:
+            raise HTTPException(status_code=413, detail="audio too long")
+        if ws and chunk:
+            try:
+                await ws.send(chunk)
+            except Exception as e:
+                print(f"instant transcription dropped: {e!r}", flush=True)
+                ws = None
+
+    transcript = None
+    if ws and reader:
+        t0 = time.time()
+        try:
+            await ws.send(json.dumps({"type": "CloseStream"}))
+            await asyncio.wait_for(reader, 4)
+            transcript = " ".join(finals).strip()
+            print(f"instant transcription: {time.time() - t0:.2f}s after upload", flush=True)
+        except Exception as e:
+            print(f"instant transcription failed, using Whisper: {e!r}", flush=True)
+        finally:
+            try:
+                await ws.close()
+            except Exception:
+                pass
+    return bytes(body), transcript
+
+
 @app.post("/v1/talk")
 async def talk(request: Request, authorization: str | None = Header(default=None)):
     check_auth(authorization)
     talker = get_talker()
-    body = await request.body()
-    if not body:
-        raise HTTPException(status_code=400, detail="empty audio")
-    if len(body) > MAX_AUDIO_BYTES:
-        raise HTTPException(status_code=413, detail="audio too long")
     # ?raw=1: the pendant streamed plain 16 kHz mono PCM while you talked
     # ?codec=ulaw: away mode (phone hotspot): 8-bit audio both ways, half the data
     codec = "ulaw" if request.query_params.get("codec") == "ulaw" else "pcm"
-    suffix = ".wav"
-    if request.query_params.get("raw") == "1":
-        suffix = ".ulaw" if codec == "ulaw" else ".pcm"
+    live = request.query_params.get("raw") == "1"
+    body, transcript = await receive_audio(request, codec, live)
+    if not body:
+        raise HTTPException(status_code=400, detail="empty audio")
+    suffix = (".ulaw" if codec == "ulaw" else ".pcm") if live else ".wav"
     wav_path = AUDIO_DIR / f"in-{uuid.uuid4().hex}{suffix}"
     wav_path.write_bytes(body)
-    return StreamingResponse(talker.stream(wav_path, codec), media_type="application/octet-stream",
+
+    cancel = threading.Event()
+    frames = talker.stream(wav_path, codec, transcript, cancel)
+
+    async def send():
+        # If the pendant hangs up (you touched it to interrupt), stop Claude and the voice.
+        try:
+            while True:
+                item = await run_in_threadpool(next, frames, None)
+                if item is None:
+                    return
+                yield item
+                if await request.is_disconnected():
+                    print("talk: pendant hung up, stopping", flush=True)
+                    return
+        finally:
+            cancel.set()
+
+    return StreamingResponse(send(), media_type="application/octet-stream",
                              headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
 
 

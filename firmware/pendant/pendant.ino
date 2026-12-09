@@ -98,6 +98,7 @@ volatile bool alertRinging = false;
 volatile uint32_t alertEpoch = 0;       // bumps when a new alert should show
 String alertTitle, alertText, alertId;  // guarded by dataLock
 volatile bool wantSpeakInbox = false;
+volatile bool bargeIn = false;          // you held the screen while it was talking
 
 // settings (saved in flash)
 int setVolume = SPEAKER_VOLUME;
@@ -570,10 +571,12 @@ void handleTalk() {
   if (how == 2) { state = SHOW_ERROR; return; }
   if (!gotAnswer && !stopPlayback) { showError(how == 0 ? "No answer came back." : "The connection dropped."); return; }
 
-  xSemaphoreTake(dataLock, portMAX_DELAY);
-  historyItems.insert(historyItems.begin(), HistoryItem{ question, answer, time(nullptr) });
-  if (historyItems.size() > 30) historyItems.pop_back();
-  xSemaphoreGive(dataLock);
+  if (gotAnswer) {
+    xSemaphoreTake(dataLock, portMAX_DELAY);
+    historyItems.insert(historyItems.begin(), HistoryItem{ question, answer, time(nullptr) });
+    if (historyItems.size() > 30) historyItems.pop_back();
+    xSemaphoreGive(dataLock);
+  }
   wantEvents = true;   // a timer or background job may have just been set
   holdAnswer();
 }
@@ -582,7 +585,7 @@ void handleTalk() {
 void holdAnswer() {
   int holdTenths = setQuiet ? 120 : 40;
   for (int i = 0; i < holdTenths && !stopPlayback && !talkHeld; i++) delay(100);
-  if (state == SPEAKING) state = IDLE;
+  if (state == SPEAKING || state == THINKING) state = IDLE;
 }
 
 // Reads the frames of a spoken answer (see talk.py), shows the text and plays the audio.
@@ -810,6 +813,10 @@ void checkUpdate(bool install) {
 void audioTask(void *) {
   for (;;) {
     if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(200))) handleTalk();
+    while (bargeIn) {   // interrupted mid-answer: the old answer has stopped, start listening
+      bargeIn = false;
+      if (talkHeld) { Serial.println("Interrupted: listening"); state = LISTENING; handleTalk(); }
+    }
     checkAlarms();
     if (wantSpeakInbox) { wantSpeakInbox = false; speakInbox(); }
     // ring every few seconds for up to a minute, while nothing else is using the speaker

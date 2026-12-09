@@ -288,4 +288,6 @@ def quickbooks_report(report: str, start: str = "", end: str = "", company: str 
 # ---------------- what's connected (for the model and for Settings) ----------------
 def status() -> dict:
     return {"calendar": calendar_enabled(), "email": email_enabled(),
+            "premium_voice": bool(_env("ELEVENLABS_API_KEY")),
+            "instant_transcription": bool(_env("DEEPGRAM_API_KEY")),
             "quickbooks": qbo_companies() if _env("QBO_CLIENT_ID") else None}

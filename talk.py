@@ -33,6 +33,10 @@ OWNER_TZ = os.environ.get("OWNER_TZ", "America/New_York")
 TALK_MAX_TOKENS = int(os.environ.get("TALK_MAX_TOKENS", "700"))
 WEB_SEARCHES_PER_QUESTION = int(os.environ.get("WEB_SEARCHES_PER_QUESTION", "3"))
 MEMORY_TURNS = 8  # past question/answer pairs kept for follow-ups
+# Premium voice (optional): ElevenLabs. Without a key the free on-server Piper voice is used.
+ELEVENLABS_KEY = os.environ.get("ELEVENLABS_API_KEY", "")
+ELEVENLABS_VOICE = os.environ.get("ELEVENLABS_VOICE_ID", "JBFqnCBsd6RMkjVDRZzb")
+ELEVENLABS_MODEL = os.environ.get("ELEVENLABS_MODEL", "eleven_flash_v2_5")
 
 VOICE_RULES = """You are the voice assistant inside a small wearable pendant. Your replies are
 spoken aloud and shown on a small round screen.
@@ -172,7 +176,28 @@ class Talker:
             return self._voice
 
     def synth(self, text: str) -> bytes:
-        """Text -> 16 kHz mono int16 PCM."""
+        """Text -> 16 kHz mono int16 PCM. Premium voice if set up, else Piper."""
+        if ELEVENLABS_KEY:
+            try:
+                return self._synth_elevenlabs(text)
+            except Exception as e:
+                print(f"premium voice failed, using Piper: {e!r}", flush=True)
+        return self._synth_piper(text)
+
+    def _synth_elevenlabs(self, text: str) -> bytes:
+        import httpx
+        if not hasattr(self, "_http"):
+            self._http = httpx.Client(timeout=15)   # keeps the connection warm between sentences
+        r = self._http.post(
+            f"https://api.elevenlabs.io/v1/text-to-speech/{ELEVENLABS_VOICE}/stream",
+            params={"output_format": "pcm_16000"},
+            headers={"xi-api-key": ELEVENLABS_KEY},
+            json={"text": text, "model_id": ELEVENLABS_MODEL},
+        )
+        r.raise_for_status()
+        return r.content[: len(r.content) // 2 * 2]
+
+    def _synth_piper(self, text: str) -> bytes:
         v = self.voice()
         rate = v.config.sample_rate
         pcm = np.concatenate([c.audio_int16_array for c in v.synthesize(text)] or [np.zeros(0, np.int16)])
@@ -264,22 +289,28 @@ class Talker:
         return t
 
     # ---------- the pipeline ----------
-    def stream(self, wav_path: pathlib.Path, codec: str = "pcm"):
-        """Generator of frames for one spoken question. codec "ulaw" sends 8-bit speech."""
+    def stream(self, wav_path: pathlib.Path, codec: str = "pcm", transcript: str | None = None,
+               cancel: threading.Event | None = None):
+        """Generator of frames for one spoken question. codec "ulaw" sends 8-bit speech.
+        transcript: already transcribed (instant transcription). cancel: set it when the
+        pendant hangs up (you interrupted), and the answer stops right away."""
         out: "queue.Queue[bytes | None]" = queue.Queue()
-        threading.Thread(target=self._work, args=(wav_path, out, codec), daemon=True).start()
+        cancel = cancel or threading.Event()
+        threading.Thread(target=self._work, args=(wav_path, out, codec, transcript, cancel), daemon=True).start()
         while True:
             item = out.get()
             if item is None:
                 return
             yield item
 
-    def _work(self, wav_path: pathlib.Path, out: "queue.Queue", codec: str = "pcm"):
+    def _work(self, wav_path: pathlib.Path, out: "queue.Queue", codec: str = "pcm",
+              transcript: str | None = None, cancel: threading.Event | None = None):
         t0 = time.time()
+        cancel = cancel or threading.Event()
         sentences: "queue.Queue[str | None]" = queue.Queue()
-        speaker = threading.Thread(target=self._speak_loop, args=(sentences, out, t0, codec), daemon=True)
+        speaker = threading.Thread(target=self._speak_loop, args=(sentences, out, t0, codec, cancel), daemon=True)
         try:
-            question = self.transcribe(wav_path)
+            question = transcript if transcript is not None else self.transcribe(wav_path)
         except Exception as e:
             out.put(_frame("E", f"Couldn't hear that ({e.__class__.__name__}).".encode()))
             out.put(_frame("D")); out.put(None)
@@ -296,7 +327,7 @@ class Talker:
                 sentences.put(answer)
             else:
                 with self.lock:
-                    answer = self._ask(question, sentences)
+                    answer = self._ask(question, sentences, cancel)
                 self.log_exchange(question, answer)
                 self.longterm.learn_async(question, answer)
         except Exception as e:
@@ -309,9 +340,10 @@ class Talker:
             out.put(_frame("D"))
             out.put(None)
             print(f"talk timing: transcribe {t1 - t0:.1f}s, total {time.time() - t0:.1f}s, "
-                  f"model {ANTHROPIC_MODEL}", flush=True)
+                  f"model {ANTHROPIC_MODEL}" + (" (interrupted)" if cancel.is_set() else ""), flush=True)
 
-    def _ask(self, question: str, sentences: "queue.Queue") -> str:
+    def _ask(self, question: str, sentences: "queue.Queue", cancel: threading.Event | None = None) -> str:
+        cancel = cancel or threading.Event()
         if time.time() - self.last_used > 30 * 60:
             self.memory = []  # a new conversation after 30 quiet minutes
         self.last_used = time.time()
@@ -327,6 +359,8 @@ class Talker:
             with self.client.messages.stream(model=ANTHROPIC_MODEL, max_tokens=TALK_MAX_TOKENS,
                                              system=self.system_prompt(), messages=messages, tools=tools) as st:
                 for delta in st.text_stream:
+                    if cancel.is_set():   # you interrupted: stop generating
+                        break
                     buf += delta
                     while True:  # hand off each finished sentence right away
                         m = re.search(r"[.!?](?=\s)", buf)
@@ -339,10 +373,14 @@ class Talker:
                             break
                         s, buf = buf[:m.end()].strip(), buf[m.end():].lstrip()
                         spoken.append(s); sentences.put(s)
+                if cancel.is_set():
+                    break   # leaving the block closes the stream, so Claude stops too
                 msg = st.get_final_message()
             if buf.strip():  # speak what was said before a tool runs ("Let me check...")
                 spoken.append(buf.strip()); sentences.put(buf.strip())
                 buf = ""
+            if cancel.is_set():
+                break
             if msg.stop_reason in ("tool_use", "pause_turn"):
                 messages.append({"role": "assistant", "content": msg.content})
                 if msg.stop_reason == "tool_use":
@@ -361,12 +399,15 @@ class Talker:
         self.memory = self.memory[-2 * MEMORY_TURNS:]
         return answer
 
-    def _speak_loop(self, sentences: "queue.Queue", out: "queue.Queue", t0: float, codec: str = "pcm"):
+    def _speak_loop(self, sentences: "queue.Queue", out: "queue.Queue", t0: float, codec: str = "pcm",
+                    cancel: threading.Event | None = None):
         first = True
         while True:
             s = sentences.get()
             if s is None:
                 return
+            if cancel is not None and cancel.is_set():
+                continue   # drain without speaking
             clean = re.sub(r"[*_#`>\[\]]", "", s)
             out.put(_frame("S", s.encode()))
             try:

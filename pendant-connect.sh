@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Connect your accounts to the pendant: calendar, email, QuickBooks.
+# Connect your accounts and premium services to the pendant:
+# calendar, email, a premium voice, instant transcription.
+# (QuickBooks support is built in but parked for now: `sudo pendant-connect quickbooks`.)
 # Everything is saved in /etc/pendant/pendant.env on this server (readable only by root
 # and the pendant service), never in the code repo.
 set -euo pipefail
@@ -107,6 +109,42 @@ EOF
   echo "Try: \"How were sales this month?\""
 }
 
+voice() {
+  cat <<'EOF'
+
+PREMIUM VOICE (ElevenLabs; replaces the built-in voice)
+  1. Sign up at elevenlabs.io (a paid plan gives you plenty of characters).
+  2. Profile (bottom left) > API Keys > Create. Copy the key.
+  3. Optional: pick a voice in the Voice Library, click it, and copy its Voice ID.
+     Press Enter to keep the default voice ("George", warm and clear).
+Leave the key empty to switch back to the free built-in voice.
+EOF
+  local key vid
+  read -rsp "API key (hidden): " key; echo; key=$(clean "$key" | tr -d ' ')
+  setvar ELEVENLABS_API_KEY "$key"
+  if [[ -n "$key" ]]; then
+    read -rp "Voice ID [keep current]: " vid; vid=$(clean "${vid:-}" | tr -d ' ')
+    [[ -n "$vid" ]] && setvar ELEVENLABS_VOICE_ID "$vid"
+  fi
+  restart
+  if [[ -n "$key" ]]; then echo "Premium voice on. Ask the pendant anything to hear it."; else echo "Back to the built-in voice."; fi
+}
+
+transcribe() {
+  cat <<'EOF'
+
+INSTANT TRANSCRIPTION (Deepgram; hears you while you talk, saves 1-2 seconds per question)
+  1. Sign up at console.deepgram.com (new accounts come with free credit).
+  2. API Keys > Create a New API Key ("Member" is fine). Copy it.
+Leave it empty to go back to the built-in transcription.
+EOF
+  local key
+  read -rsp "API key (hidden): " key; echo; key=$(clean "$key" | tr -d ' ')
+  setvar DEEPGRAM_API_KEY "$key"
+  restart
+  if [[ -n "$key" ]]; then echo "Instant transcription on."; else echo "Back to built-in transcription."; fi
+}
+
 show() {
   echo; echo "Connected now:"
   api /v1/connections | python3 -c "
@@ -114,18 +152,20 @@ import sys, json
 s = json.load(sys.stdin)
 print('  Calendar:  ', 'yes' if s['calendar'] else 'no')
 print('  Email:     ', 'yes' if s['email'] else 'no')
+print('  Voice:     ', 'premium (ElevenLabs)' if s.get('premium_voice') else 'built-in')
+print('  Hearing:   ', 'instant (Deepgram)' if s.get('instant_transcription') else 'built-in')
 q = s['quickbooks']
-print('  QuickBooks:', ', '.join(q) if q else ('app keys saved, no company yet' if q == [] else 'no'))"
+if q: print('  QuickBooks:', ', '.join(q))"
 }
 
 case "${1:-}" in
-  calendar) calendar ;; email) mail ;; quickbooks) quickbooks ;; status) show ;;
+  calendar) calendar ;; email) mail ;; voice) voice ;; transcription) transcribe ;; quickbooks) quickbooks ;; status) show ;;
   *)
     show
     echo
     echo "What do you want to connect?"
-    echo "  1) Calendar   2) Email   3) QuickBooks   4) Nothing, quit"
-    read -rp "Choose 1-4: " c
-    case "$c" in 1) calendar ;; 2) mail ;; 3) quickbooks ;; *) exit 0 ;; esac
+    echo "  1) Calendar   2) Email   3) Premium voice   4) Instant transcription   5) Quit"
+    read -rp "Choose 1-5: " c
+    case "$c" in 1) calendar ;; 2) mail ;; 3) voice ;; 4) transcribe ;; *) exit 0 ;; esac
     show ;;
 esac
