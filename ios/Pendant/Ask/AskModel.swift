@@ -71,10 +71,21 @@ final class AskModel {
     /// Mic loudness while listening, 0...1.
     var micLevel: Float { audio?.level ?? 0 }
 
-    func startListening(app: AppModel) async {
-        guard voice == .off || voice == .speaking else { return }
+    /// Tapped rather than held: it keeps listening and sends by itself when you stop talking.
+    private(set) var handsFree = false
+    private var starting = false        // waiting on the microphone permission or the audio setup
+    private var releasedEarly = false   // the finger came up while it was still starting
+    private var autoStop: Task<Void, Never>?
+
+    /// Hold the mic: listens until you let go. A quick tap (or `handsFree`, e.g. from the
+    /// Action Button) listens until you stop talking.
+    func startListening(app: AppModel, handsFree: Bool = false) async {
+        guard voice == .off || voice == .speaking, !starting else { return }
         interrupt()
-        holding = true
+        starting = true
+        releasedEarly = false
+        holding = !handsFree
+        defer { starting = false }
         let allowed = fakeMicAllowed(app) ? true : await VoiceAudio.microphoneAllowed()
         guard allowed else {
             holding = false
@@ -88,7 +99,6 @@ final class AskModel {
         #endif
         let audio = self.audio ?? VoiceAudio(fakeMic: fake)
         self.audio = audio
-        guard holding else { return }   // let go while the permission question was up
         let (stream, upload) = AsyncStream.makeStream(of: Data.self)
         do {
             try audio.startRecording { upload.yield($0) }
@@ -98,25 +108,66 @@ final class AskModel {
             Haptics.tap()
             // Start sending now: the server hears it while you talk, so the answer is quicker.
             talkTask = Task { await self.talk(audio: stream, app: app) }
+            if handsFree || releasedEarly { listenHandsFree(app: app) }
         } catch {
             upload.finish()
             messages.append(ChatMessage(role: .system, text: (error as? LocalizedError)?.errorDescription ?? "The microphone isn't available."))
         }
     }
 
+    /// The finger came off the mic.
     func stopListening(app: AppModel) {
         holding = false
+        if starting { releasedEarly = true; return }   // a quick tap: listen hands-free
+        guard voice == .listening else { return }
+        if !handsFree && Date.now.timeIntervalSince(listenStarted) < 0.35 {
+            listenHandsFree(app: app)   // a quick tap: keep listening until you stop talking
+            return
+        }
+        sendVoice(app: app)   // let go after holding, or a second tap while hands-free
+    }
+
+    /// Stops recording and lets the server answer.
+    private func sendVoice(app: AppModel) {
         guard voice == .listening, let audio else { return }
+        autoStop?.cancel()
+        autoStop = nil
+        handsFree = false
         let bytes = audio.stopRecording()
-        guard Date.now.timeIntervalSince(listenStarted) > 0.35, bytes > 16_000 / 2 else {
+        guard bytes > 16_000 / 2 else {   // under a quarter second of sound
             interrupt()
-            messages.append(ChatMessage(role: .system, text: "Hold the mic while you talk, then let go."))
+            messages.append(ChatMessage(role: .system, text: "Tap the mic and talk, or hold it while you talk."))
             return
         }
         upload?.finish()   // ends the upload; the server answers
         upload = nil
         voice = .thinking
         Haptics.tap()
+    }
+
+    /// Sends once you've talked and then gone quiet for a moment.
+    private func listenHandsFree(app: AppModel) {
+        handsFree = true
+        autoStop?.cancel()
+        autoStop = Task { @MainActor [weak self] in
+            let began = Date.now
+            var heard = false
+            var quietSince: Date?
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(80))
+                guard let self, self.voice == .listening, self.handsFree else { return }
+                let now = Date.now, level = self.micLevel
+                if level > 0.12 { heard = true; quietSince = nil }
+                else if level < 0.07 { quietSince = quietSince ?? now }
+                if heard, let q = quietSince, now.timeIntervalSince(q) > 1.2 { self.sendVoice(app: app); return }
+                if !heard, now.timeIntervalSince(began) > 8 {
+                    self.interrupt()
+                    self.messages.append(ChatMessage(role: .system, text: "I didn't hear anything. Tap the mic and talk, or hold it."))
+                    return
+                }
+                if now.timeIntervalSince(began) > 30 { self.sendVoice(app: app); return }   // like the pendant's limit
+            }
+        }
     }
 
     private func fakeMicAllowed(_ app: AppModel) -> Bool {
@@ -131,6 +182,9 @@ final class AskModel {
     func interrupt() {
         talkTask?.cancel()
         talkTask = nil
+        autoStop?.cancel()
+        autoStop = nil
+        handsFree = false
         if voice == .listening { audio?.stopRecording() }
         upload?.finish()
         upload = nil

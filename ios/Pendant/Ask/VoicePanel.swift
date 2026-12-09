@@ -4,8 +4,10 @@ import SwiftUI
 /// amber while it thinks, blue while it speaks. Tap to stop, like the pendant.
 struct VoicePanel: View {
     let phase: AskModel.VoicePhase
+    var handsFree = false
     let level: () -> Float
     let stop: () -> Void
+    var send: () -> Void = {}
 
     var body: some View {
         VStack(spacing: 6) {
@@ -21,7 +23,7 @@ struct VoicePanel: View {
         .frame(maxWidth: .infinity)
         .padding(.vertical, 8)
         .contentShape(Rectangle())
-        .onTapGesture { if phase != .listening { stop() } }
+        .onTapGesture { if phase != .listening { stop() } else if handsFree { send() } }
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(phase == .listening ? [] : .isButton)
         .accessibilityHint(phase == .listening ? "" : "Stops the answer")
@@ -46,7 +48,8 @@ struct VoicePanel: View {
     }
 
     private var hint: String {
-        phase == .listening ? "Let go to send" : "Tap to stop"
+        guard phase == .listening else { return "Tap to stop" }
+        return handsFree ? "Sends when you stop talking" : "Let go to send"
     }
 }
 

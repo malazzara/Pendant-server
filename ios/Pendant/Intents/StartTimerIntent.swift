@@ -1,5 +1,6 @@
 import AppIntents
 import Foundation
+import WidgetKit
 
 /// "Start a Pendant timer": rings on the pendant (and pushes to the phone) when it's done.
 struct StartTimerIntent: AppIntent {
@@ -12,6 +13,14 @@ struct StartTimerIntent: AppIntent {
     @Parameter(title: "Label", default: "")
     var label: String
 
+    init() {}
+
+    /// For the widget's quick timer buttons.
+    init(minutes: Int, label: String = "") {
+        duration = Measurement(value: Double(minutes), unit: .minutes)
+        self.label = label
+    }
+
     static var parameterSummary: some ParameterSummary {
         Summary("Start a \(\.$duration) Pendant timer") { \.$label }
     }
@@ -23,6 +32,7 @@ struct StartTimerIntent: AppIntent {
         }
         let name = label.trimmingCharacters(in: .whitespacesAndNewlines)
         _ = try await IntentAPI.run { try await $0.addTimer(seconds: seconds, label: name) }
+        WidgetCenter.shared.reloadAllTimelines()   // show the new countdown
         let length = Duration.seconds(seconds).formatted(.units(allowed: [.hours, .minutes, .seconds], width: .wide))
         return .result(dialog: name.isEmpty ? "Timer set for \(length)." : "\(name) timer set for \(length).")
     }

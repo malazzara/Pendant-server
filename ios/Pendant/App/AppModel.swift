@@ -14,6 +14,8 @@ final class AppModel {
     private(set) var isDemo: Bool
 
     var selectedTab: AppTab = .home
+    /// Set by "Talk to Pendant": Ask starts listening hands-free as soon as it's showing.
+    var talkRequested = false
     /// Inbox item to scroll to on Home (set when a push notification is tapped).
     var focusInboxID: String?
     /// Bumped when something else changed server data that Home shows (e.g. a push arrived).

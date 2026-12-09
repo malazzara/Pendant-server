@@ -65,7 +65,10 @@ final class VoiceAudio {
 
     /// The mic's current loudness, 0...1, for the listening orb.
     var level: Float {
-        if let fakeStart { return Float(0.35 + 0.3 * sin(Date.now.timeIntervalSince(fakeStart) * 9)) }
+        if let fakeStart {   // "talks" for 1.6 s, then goes quiet
+            let t = Date.now.timeIntervalSince(fakeStart)
+            return t < 1.6 ? Float(0.4 + 0.25 * sin(t * 9)) : 0.02
+        }
         return sink?.level ?? 0
     }
 

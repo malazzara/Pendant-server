@@ -5,5 +5,7 @@ import WidgetKit
 struct PendantWidgetsBundle: WidgetBundle {
     var body: some Widget {
         PendantStatusWidget()
+        TalkControl()
+        TimerControl()
     }
 }

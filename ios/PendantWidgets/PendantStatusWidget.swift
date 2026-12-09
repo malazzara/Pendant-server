@@ -9,8 +9,8 @@ struct PendantStatusWidget: Widget {
                 .containerBackground(for: .widget) { Color.black }
         }
         .configurationDisplayName("Pendant")
-        .description("Your pendant's battery and the next timer.")
-        .supportedFamilies([.accessoryCircular, .accessoryRectangular, .accessoryInline, .systemSmall])
+        .description("Your pendant's battery and the next timer. The wide one adds quick timer buttons.")
+        .supportedFamilies([.accessoryCircular, .accessoryRectangular, .accessoryInline, .systemSmall, .systemMedium])
     }
 }
 
@@ -23,6 +23,7 @@ struct StatusWidgetView: View {
         case .accessoryCircular: circular
         case .accessoryRectangular: rectangular
         case .accessoryInline: inline
+        case .systemMedium: medium.environment(\.colorScheme, .dark)
         default: small.environment(\.colorScheme, .dark)   // always on black, like the app
         }
     }
@@ -99,6 +100,45 @@ struct StatusWidgetView: View {
 
     // MARK: home screen
 
+    /// The small widget's status, plus buttons: talk, and timers that start without opening the app.
+    private var medium: some View {
+        HStack(spacing: 14) {
+            small
+            if entry.paired {
+                Grid(horizontalSpacing: 8, verticalSpacing: 8) {
+                    GridRow {
+                        Button(intent: TalkToPendantIntent()) {
+                            Image(systemName: "mic.fill").font(.title3)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        }
+                        .tint(Color.pAccent)
+                        timerButton(5)
+                    }
+                    GridRow {
+                        timerButton(10)
+                        timerButton(20)
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.roundedRectangle(radius: 14))
+                .frame(width: 150)
+            }
+        }
+    }
+
+    private func timerButton(_ minutes: Int) -> some View {
+        Button(intent: StartTimerIntent(minutes: minutes)) {
+            VStack(spacing: 0) {
+                Text("\(minutes)").font(.system(.title3, design: .rounded).weight(.semibold))
+                Text("min").font(.caption2)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .tint(Color.pCard)
+        .foregroundStyle(Color.pText)
+        .accessibilityLabel("Start a \(minutes)-minute timer")
+    }
+
     private var small: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .top) {
@@ -145,6 +185,12 @@ struct StatusWidgetView: View {
 } timeline: {
     StatusEntry.sample
     StatusEntry(date: .now, paired: true, battery: 31, online: false)
+}
+
+#Preview(as: .systemMedium) {
+    PendantStatusWidget()
+} timeline: {
+    StatusEntry.sample
 }
 
 #Preview(as: .accessoryRectangular) {

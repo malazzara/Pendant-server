@@ -63,10 +63,15 @@ targets:
       - Pendant/Core/TalkFrame.swift
       - Pendant/Core/Theme.swift
       - Pendant/Core/OrbView.swift
+      # The intents its buttons run (the timer runs here; Talk to Pendant opens the app).
+      - Pendant/Intents/IntentSupport.swift
+      - Pendant/Intents/StartTimerIntent.swift
+      - Pendant/Intents/TalkToPendantIntent.swift
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.lazzara.pendant.widgets
         PRODUCT_NAME: PendantWidgets
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: $(inherited) WIDGET_EXTENSION
     entitlements:
       path: PendantWidgets/PendantWidgets.entitlements
       properties:

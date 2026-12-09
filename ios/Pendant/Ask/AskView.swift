@@ -38,7 +38,8 @@ struct AskView: View {
             .safeAreaInset(edge: .bottom) {
                 VStack(spacing: 0) {
                     if model.voice != .off {
-                        VoicePanel(phase: model.voice, level: { model.micLevel }, stop: { model.interrupt() })
+                        VoicePanel(phase: model.voice, handsFree: model.handsFree, level: { model.micLevel },
+                                   stop: { model.interrupt() }, send: { model.stopListening(app: app) })
                             .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
                     composer
@@ -47,6 +48,12 @@ struct AskView: View {
                 .background(.black)
             }
             .onDisappear { model.endVoice() }
+            .onChange(of: app.talkRequested, initial: true) {
+                // "Talk to Pendant" (Action Button, Siri, Control Center): start listening right away.
+                guard app.talkRequested else { return }
+                app.talkRequested = false
+                Task { await model.startListening(app: app, handsFree: true) }
+            }
             .pendantBackground()
             .navigationTitle("Ask")
             .toolbar {
@@ -71,7 +78,7 @@ struct AskView: View {
         VStack(spacing: 12) {
             OrbView(state: .idle, size: 80)
             Text("Ask anything").font(.system(.title2, design: .rounded, weight: .bold)).foregroundStyle(Color.pText)
-            Text("Same memory, tools and voice as your pendant. Hold the mic to talk, or type. Use Hand off for longer tasks that run in the background.")
+            Text("Same memory, tools and voice as your pendant. Tap the mic and talk (or hold it), or type. Use Hand off for longer tasks that run in the background.")
                 .font(.subheadline).foregroundStyle(Color.pSecondary).multilineTextAlignment(.center)
                 .frame(maxWidth: 420)
         }
