@@ -2,6 +2,10 @@
 # Builds the pendant firmware and flashes it to the board (Mac).
 # Usage:  bash firmware/flash.sh          build + upload
 #         bash firmware/flash.sh log      also show the board's log afterwards
+# Test switches (the pendant then offers the normal build as an update, so you can go back
+# with Settings > Software > Update now, or it installs overnight):
+#   PERF=1   show frames per second and CPU load at the bottom of the screen
+#   SPI80=1  run the screen link at 80 MHz instead of 40 (faster drawing; test before keeping)
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 export PATH="$HOME/pendant/bin:$PATH"
@@ -29,6 +33,14 @@ sed -i '' -e 's/^#define LV_MEM_CUSTOM 0/#define LV_MEM_CUSTOM 1/' \
   -e 's/#define LV_MEM_CUSTOM_ALLOC   malloc/#define LV_MEM_CUSTOM_ALLOC   ps_malloc/' \
   -e 's/#define LV_MEM_CUSTOM_REALLOC realloc/#define LV_MEM_CUSTOM_REALLOC ps_realloc/' "$LIBS/lv_conf.h"
 grep -q "LV_MEM_CUSTOM_ALLOC   ps_malloc" "$LIBS/lv_conf.h" || { echo "Couldn't set LVGL to use PSRAM"; exit 1; }
+TEST=""
+if [[ "${PERF:-}" == 1 ]]; then
+  sed -i '' -e 's/^#define LV_USE_PERF_MONITOR 0/#define LV_USE_PERF_MONITOR 1/' \
+    -e 's/#define LV_USE_PERF_MONITOR_POS .*/#define LV_USE_PERF_MONITOR_POS LV_ALIGN_BOTTOM_MID/' "$LIBS/lv_conf.h"
+  TEST="$TEST-perf"; echo "Test build: frame-rate meter on."
+fi
+EXTRA=""
+if [[ "${SPI80:-}" == 1 ]]; then EXTRA="-DLCD_SPI_HZ=80000000"; TEST="$TEST-spi80"; echo "Test build: screen link at 80 MHz."; fi
 if [[ ! -d "$LIBS/ArduinoJson" ]]; then
   echo "Installing ArduinoJson..."
   arduino-cli lib install ArduinoJson >/dev/null
@@ -47,13 +59,14 @@ else
   echo "(Couldn't fetch the token from the server; using the one in config.h.)"
 fi
 # Stamp the build with the code version, so wireless updates know what's installed.
-echo "#define FW_BUILD \"$(git -C "$HERE" rev-parse --short HEAD 2>/dev/null || echo dev)\"" > "$HERE/pendant/build_info.h"
+echo "#define FW_BUILD \"$(git -C "$HERE" rev-parse --short HEAD 2>/dev/null || echo dev)$TEST\"" > "$HERE/pendant/build_info.h"
 
 PORT=$(ls /dev/cu.usbmodem* 2>/dev/null | head -1 || true)
 [[ -n "$PORT" ]] || { echo "Board not found. Check the USB cable, or do the BOOT-button routine."; exit 1; }
 echo "Board on $PORT"
 
-arduino-cli compile --build-property "compiler.optimization_flags=-O2" --upload -p "$PORT" --fqbn "$FQBN" --libraries "$LIBS" "$HERE/pendant"
+arduino-cli compile --build-property "compiler.optimization_flags=-O2" \
+  --build-property "compiler.cpp.extra_flags=$EXTRA" --upload -p "$PORT" --fqbn "$FQBN" --libraries "$LIBS" "$HERE/pendant"
 
 if [[ "${1:-}" == "log" ]]; then
   sleep 2
