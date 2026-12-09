@@ -39,7 +39,14 @@ spoken aloud and shown on a small round screen.
 - If the request was misheard or unclear, ask one short question.
 - Use a tool only when the answer needs fresh or personal information. For weather always
   use get_weather. When the user asks you to remember something, use save_note; check
-  read_notes when a question may depend on something they told you before."""
+  read_notes when a question may depend on something they told you before.
+- Your built-in knowledge is months out of date. For news, events, schedules, prices, sports,
+  openings and closings, anything "this week", "today", "upcoming" or "latest", always use
+  web_search first; never answer those from memory.
+- Check the date on every result against today's date (given below). Only call something
+  upcoming or current if its date is today or later; if the newest thing you found already
+  happened, say so and say when. Include the date when you mention an event. If you can't
+  find anything current, say that plainly rather than offering an old result."""
 
 TOOLS = [
     {
