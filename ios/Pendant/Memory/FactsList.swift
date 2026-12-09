@@ -23,6 +23,7 @@ struct FactsList: View {
             }
         }
         .scrollContentBackground(.hidden)
+        .readableContentMargins()
         .toolbar {
             ToolbarItem(placement: .topBarLeading) { EditButton() }
             ToolbarItem(placement: .topBarTrailing) {

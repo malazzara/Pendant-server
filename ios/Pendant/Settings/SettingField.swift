@@ -61,6 +61,8 @@ struct SettingField: View {
                 }
             }
         }
+        // The Remove button would otherwise pull the row divider in to start under it.
+        .alignmentGuide(.listRowSeparatorLeading) { _ in 0 }
     }
 
     private var time: some View {

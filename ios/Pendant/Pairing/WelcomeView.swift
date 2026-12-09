@@ -23,6 +23,7 @@ struct WelcomeView: View {
                     .multilineTextAlignment(.center)
             }
             .padding(.horizontal, 32)
+            .readableWidth(560)
 
             if let error = model.error {
                 Text(error)
@@ -52,6 +53,7 @@ struct WelcomeView: View {
             }
             .disabled(model.isChecking)
             .padding(.horizontal, 24)
+            .readableWidth(480)
             .padding(.bottom, 16)
         }
         .frame(maxWidth: .infinity)

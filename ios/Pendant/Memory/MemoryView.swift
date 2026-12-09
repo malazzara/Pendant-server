@@ -16,10 +16,11 @@ struct MemoryView: View {
                 }
                 .pickerStyle(.segmented)
                 .padding(.horizontal)
+                .readableWidth()
                 .padding(.bottom, 8)
 
                 if let error = model.error {
-                    ErrorBanner(message: error) { Task { await model.load(app: app) } }.padding(.horizontal)
+                    ErrorBanner(message: error) { Task { await model.load(app: app) } }.padding(.horizontal).readableWidth()
                 }
                 switch section {
                 case .facts: FactsList(model: model)

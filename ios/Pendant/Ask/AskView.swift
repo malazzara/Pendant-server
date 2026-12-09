@@ -25,6 +25,7 @@ struct AskView: View {
                         }
                     }
                     .padding()
+                    .readableWidth()
                 }
                 .scrollDismissesKeyboard(.interactively)
                 .onChange(of: model.messages.count) {
@@ -61,6 +62,7 @@ struct AskView: View {
             Text("Ask anything").font(.system(.title2, design: .rounded, weight: .bold)).foregroundStyle(Color.pText)
             Text("Same memory and tools as your pendant. Use Hand off for longer tasks that run in the background.")
                 .font(.subheadline).foregroundStyle(Color.pSecondary).multilineTextAlignment(.center)
+                .frame(maxWidth: 420)
         }
         .padding(.top, 60)
         .padding(.horizontal, 24)
@@ -95,6 +97,7 @@ struct AskView: View {
         }
         .padding(.horizontal)
         .padding(.vertical, 8)
+        .readableWidth()
         .background(.black)
     }
 }

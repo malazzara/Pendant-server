@@ -27,6 +27,7 @@ struct HistoryList: View {
             }
         }
         .scrollContentBackground(.hidden)
+        .readableContentMargins()
         .searchable(text: $query, prompt: "Search history")
     }
 }

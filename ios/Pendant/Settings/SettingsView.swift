@@ -34,6 +34,7 @@ struct SettingsView: View {
                 pairingSection
             }
             .scrollContentBackground(.hidden)
+            .readableContentMargins()
             .pendantBackground()
             .navigationTitle("Settings")
             .toolbar {

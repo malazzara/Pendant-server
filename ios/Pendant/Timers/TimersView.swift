@@ -31,6 +31,7 @@ struct TimersView: View {
                 }
             }
             .scrollContentBackground(.hidden)
+            .readableContentMargins()
             .pendantBackground()
             .navigationTitle("Timers")
             .toolbar {

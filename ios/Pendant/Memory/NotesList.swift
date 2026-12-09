@@ -23,6 +23,7 @@ struct NotesList: View {
             }
         }
         .scrollContentBackground(.hidden)
+        .readableContentMargins()
     }
 }
 
