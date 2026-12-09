@@ -6,3 +6,4 @@ ios/*.xcodeproj/
 ios/build/
 ios/DerivedData/
 *.p8
+.DS_Store
