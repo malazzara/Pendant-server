@@ -22,7 +22,8 @@ without saying so; if the app needs a new endpoint, add it to `app.py` and the s
 1. App Store Connect > Apps > "+" > New App: iOS, name "Pendant" (or similar if taken),
    bundle ID `com.lazzara.pendant`, SKU anything.
 2. Bump `CURRENT_PROJECT_VERSION` in `project.yml` for every upload.
-3. Xcode > Product > Archive > Distribute App > TestFlight & App Store > Upload.
+3. `./upload.sh` archives and uploads from the command line (uses the Xcode-signed-in account).
+   Or: Xcode > Product > Archive > Distribute App > TestFlight & App Store > Upload.
 4. App Store Connect > TestFlight > add Michael as an internal tester. Install from the
    TestFlight app. Internal builds don't need review.
 
