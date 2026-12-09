@@ -37,6 +37,8 @@ protocol PendantAPI: Sendable {
     func settings() async throws -> [String: SettingValue]
     func updateSettings(_ changes: [String: String]) async throws -> [String: SettingValue]
     func registerPush(token: String, sandbox: Bool, name: String) async throws -> Bool
+    /// Spoken question (16 kHz mono 16-bit PCM) -> the pendant's streamed answer: words and voice.
+    func talk(pcm: Data) async throws -> AsyncThrowingStream<TalkFrame, any Error>
 }
 
 struct LiveAPI: PendantAPI {
@@ -151,5 +153,49 @@ struct LiveAPI: PendantAPI {
         struct Body: Encodable { let token: String; let sandbox: Bool; let name: String }
         let r: RegisterResponse = try await call("POST", "v1/app/register", body: Body(token: token, sandbox: sandbox, name: name))
         return r.pushReady ?? false
+    }
+
+    func talk(pcm: Data) async throws -> AsyncThrowingStream<TalkFrame, any Error> {
+        guard var comps = URLComponents(url: pairing.url.appending(path: "v1/talk"), resolvingAgainstBaseURL: false) else {
+            throw APIError.badResponse
+        }
+        comps.queryItems = [URLQueryItem(name: "raw", value: "1")]   // plain 16 kHz PCM, like the pendant
+        guard let url = comps.url else { throw APIError.badResponse }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("Bearer \(pairing.token)", forHTTPHeaderField: "Authorization")
+        req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        req.httpBody = pcm
+        let bytes: URLSession.AsyncBytes, response: URLResponse
+        do {
+            (bytes, response) = try await Self.session.bytes(for: req)
+        } catch let e as URLError where e.code == .cancelled {
+            throw CancellationError()
+        } catch {
+            throw APIError.transport((error as? URLError)?.localizedDescription ?? "Can't reach the server.")
+        }
+        guard let http = response as? HTTPURLResponse else { throw APIError.badResponse }
+        switch http.statusCode {
+        case 200..<300: break
+        case 401: throw APIError.unauthorized
+        default: throw APIError.server(status: http.statusCode, detail: "")
+        }
+        return AsyncThrowingStream { continuation in
+            let reader = Task {
+                var parser = TalkFrameParser()
+                do {
+                    // AsyncBytes is buffered underneath; handing each byte on keeps short
+                    // frames (the transcript, each sentence) from waiting on later audio.
+                    for try await byte in bytes {
+                        for f in parser.feed(CollectionOfOne(byte)) { continuation.yield(f) }
+                    }
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: (error as? URLError)?.code == .cancelled ? CancellationError() : error)
+                }
+            }
+            // Stopping early hangs up, and the server stops Claude and the voice.
+            continuation.onTermination = { _ in reader.cancel() }
+        }
     }
 }

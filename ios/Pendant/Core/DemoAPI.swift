@@ -125,4 +125,37 @@ actor DemoAPI: PendantAPI {
     }
 
     func registerPush(token: String, sandbox: Bool, name: String) async throws -> Bool { false }
+
+    /// Words only (the demo has no voice): a short tone stands in for each spoken sentence.
+    nonisolated func talk(pcm: Data) async throws -> AsyncThrowingStream<TalkFrame, any Error> {
+        let seconds = Double(pcm.count) / 32_000
+        return AsyncThrowingStream { continuation in
+            let task = Task {
+                try? await Task.sleep(for: .seconds(0.8))
+                continuation.yield(.transcript(seconds < 0.4 ? "" : "How much dough do I need for Saturday?"))
+                try? await Task.sleep(for: .seconds(1.2))
+                for s in ["This is the demo, so I'm guessing.",
+                          "Last Saturday you sold about 140 larges, so plan on roughly 190 pounds of dough."] {
+                    if Task.isCancelled { break }
+                    continuation.yield(.sentence(s))
+                    continuation.yield(.audio(Self.tone(seconds: 1.4)))
+                    try? await Task.sleep(for: .seconds(1.4))
+                }
+                continuation.yield(.done)
+                continuation.finish()
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
+    /// A quiet, soft 220 Hz hum in the server's format (16 kHz mono 16-bit).
+    private static func tone(seconds: Double) -> Data {
+        let n = Int(16_000 * seconds)
+        var samples = [Int16](repeating: 0, count: n)
+        for i in 0..<n {
+            let fade = min(1, Double(min(i, n - i)) / 1600)
+            samples[i] = Int16(1200 * fade * sin(2 * .pi * 220 * Double(i) / 16_000))
+        }
+        return samples.withUnsafeBufferPointer { Data(buffer: $0) }
+    }
 }

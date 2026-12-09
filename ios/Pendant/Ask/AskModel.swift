@@ -4,7 +4,7 @@ struct ChatMessage: Identifiable, Hashable, Sendable {
     enum Role: Sendable { case me, assistant, system }
     let id = UUID()
     let role: Role
-    let text: String
+    var text: String
 }
 
 @MainActor
@@ -56,6 +56,126 @@ final class AskModel {
     }
 
     func clear() { messages.removeAll() }
+
+    // MARK: voice (hold to talk, like the pendant)
+
+    enum VoicePhase: Sendable { case off, listening, thinking, speaking }
+
+    private(set) var voice: VoicePhase = .off
+    private var audio: VoiceAudio?
+    private var talkTask: Task<Void, Never>?
+    private var listenStarted = Date.distantPast
+    private var holding = false   // the finger is still on the mic
+
+    /// Mic loudness while listening, 0...1.
+    var micLevel: Float { audio?.level ?? 0 }
+
+    func startListening(app: AppModel) async {
+        guard voice == .off || voice == .speaking else { return }
+        interrupt()
+        holding = true
+        let allowed = fakeMicAllowed(app) ? true : await VoiceAudio.microphoneAllowed()
+        guard allowed else {
+            holding = false
+            messages.append(ChatMessage(role: .system, text: "Pendant needs the microphone to hear you. Turn it on in Settings > Pendant."))
+            return
+        }
+        #if targetEnvironment(simulator)
+        let fake = app.isDemo
+        #else
+        let fake = false
+        #endif
+        let audio = self.audio ?? VoiceAudio(fakeMic: fake)
+        self.audio = audio
+        guard holding else { return }   // let go while the permission question was up
+        do {
+            try audio.startRecording()
+            listenStarted = .now
+            voice = .listening
+            Haptics.tap()
+        } catch {
+            messages.append(ChatMessage(role: .system, text: (error as? LocalizedError)?.errorDescription ?? "The microphone isn't available."))
+        }
+    }
+
+    func stopListening(app: AppModel) {
+        holding = false
+        guard voice == .listening, let audio else { return }
+        let pcm = audio.stopRecording()
+        guard Date.now.timeIntervalSince(listenStarted) > 0.35, pcm.count > 16_000 / 2 else {
+            voice = .off
+            messages.append(ChatMessage(role: .system, text: "Hold the mic while you talk, then let go."))
+            return
+        }
+        voice = .thinking
+        Haptics.tap()
+        talkTask = Task { await self.talk(pcm: pcm, app: app) }
+    }
+
+    private func fakeMicAllowed(_ app: AppModel) -> Bool {
+        #if targetEnvironment(simulator)
+        app.isDemo
+        #else
+        false
+        #endif
+    }
+
+    /// Stops listening or speaking right away (the server stops too).
+    func interrupt() {
+        talkTask?.cancel()
+        talkTask = nil
+        if voice == .listening { _ = audio?.stopRecording() }
+        audio?.stopPlayback()
+        voice = .off
+    }
+
+    /// Lets go of the mic and speaker, e.g. when leaving the tab.
+    func endVoice() {
+        interrupt()
+        audio?.shutDown()
+    }
+
+    private func talk(pcm: Data, app: AppModel) async {
+        var answerIndex: Int?
+        do {
+            for try await frame in try await app.api.talk(pcm: pcm) {
+                switch frame {
+                case .transcript(let text):
+                    let heard = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    messages.append(ChatMessage(role: .me, text: heard.isEmpty ? "…" : heard))
+                case .sentence(let text):
+                    if let i = answerIndex, messages.indices.contains(i) {
+                        messages[i].text += " " + text
+                    } else {
+                        messages.append(ChatMessage(role: .assistant, text: text))
+                        answerIndex = messages.count - 1
+                    }
+                case .audio(let pcm):
+                    audio?.play(pcm: pcm)
+                    if voice == .thinking { voice = .speaking }
+                case .error(let text):
+                    messages.append(ChatMessage(role: .system, text: text))
+                case .done:
+                    break
+                }
+            }
+        } catch is CancellationError {
+            return
+        } catch {
+            if let msg = app.message(for: error) { messages.append(ChatMessage(role: .system, text: msg)) }
+        }
+        guard !Task.isCancelled else { return }
+        if let audio, audio.isPlaying {
+            voice = .speaking
+            audio.whenIdle { [weak self] in self?.finishedSpeaking() }
+        } else {
+            voice = .off
+        }
+    }
+
+    private func finishedSpeaking() {
+        if voice == .speaking { voice = .off }
+    }
 }
 
 extension String {

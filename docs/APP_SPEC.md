@@ -64,8 +64,10 @@ A chat screen with the same assistant (same memory, tools, web search) as the pe
 - Conversation shown as bubbles; long-press to copy.
 - A "Hand off" button next to Send: sends the text as a background job
   (`POST /v1/handoff {"task","title"}`; ask for a 2–4 word title, prefilled from the text).
-- v1.1: hold-to-talk mic button that records 16 kHz mono 16-bit PCM and streams it to
-  `POST /v1/talk?raw=1`, then plays the streamed reply (see "Voice protocol").
+- Hold-to-talk mic button (shown when the text field is empty) that records 16 kHz mono 16-bit
+  PCM, sends it to `POST /v1/talk?raw=1`, and plays the streamed reply (see "Voice protocol").
+  The transcript and each sentence appear as bubbles; a big orb shows listening / thinking /
+  speaking; tap it or the stop button to interrupt.
 
 ### 3. Timers
 - List from `GET /v1/alarms` (`{id, at, label, kind}`), live countdowns for timers,

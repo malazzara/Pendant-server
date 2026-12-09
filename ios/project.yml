@@ -44,6 +44,7 @@ targets:
         UIUserInterfaceStyle: Dark
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]   # Apple rejects uploads without all four
         UIBackgroundModes: [remote-notification]
+        NSMicrophoneUsageDescription: Pendant listens while you hold the mic button, so you can talk to it like the pendant.
         NSCameraUsageDescription: Pendant uses the camera to scan the pairing code shown by your server.
         ITSAppUsesNonExemptEncryption: false
 

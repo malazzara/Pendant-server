@@ -35,7 +35,18 @@ struct AskView: View {
                     if model.isWaiting { withAnimation { proxy.scrollTo("typing", anchor: .bottom) } }
                 }
             }
-            .safeAreaInset(edge: .bottom) { composer }
+            .safeAreaInset(edge: .bottom) {
+                VStack(spacing: 0) {
+                    if model.voice != .off {
+                        VoicePanel(phase: model.voice, level: { model.micLevel }, stop: { model.interrupt() })
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
+                    composer
+                }
+                .animation(.spring(duration: 0.35), value: model.voice)
+                .background(.black)
+            }
+            .onDisappear { model.endVoice() }
             .pendantBackground()
             .navigationTitle("Ask")
             .toolbar {
@@ -60,7 +71,7 @@ struct AskView: View {
         VStack(spacing: 12) {
             OrbView(state: .idle, size: 80)
             Text("Ask anything").font(.system(.title2, design: .rounded, weight: .bold)).foregroundStyle(Color.pText)
-            Text("Same memory and tools as your pendant. Use Hand off for longer tasks that run in the background.")
+            Text("Same memory, tools and voice as your pendant. Hold the mic to talk, or type. Use Hand off for longer tasks that run in the background.")
                 .font(.subheadline).foregroundStyle(Color.pSecondary).multilineTextAlignment(.center)
                 .frame(maxWidth: 420)
         }
@@ -85,20 +96,26 @@ struct AskView: View {
             .foregroundStyle(model.canSend ? Color.pAmber : Color.pTertiary)
             .disabled(!model.canSend)
             .accessibilityLabel("Hand off")
-            Button {
-                Haptics.tap()
-                Task { await model.send(app: app) }
-            } label: {
-                Image(systemName: "arrow.up.circle.fill").font(.system(size: 34))
+            if model.draft.isEmpty || model.voice != .off {
+                MicButton(phase: model.voice,
+                          press: { Task { await model.startListening(app: app) } },
+                          release: { model.stopListening(app: app) },
+                          stop: { model.interrupt() })
+            } else {
+                Button {
+                    Haptics.tap()
+                    Task { await model.send(app: app) }
+                } label: {
+                    Image(systemName: "arrow.up.circle.fill").font(.system(size: 34))
+                }
+                .foregroundStyle(model.canSend ? Color.pAccent : Color.pTertiary)
+                .disabled(!model.canSend)
+                .accessibilityLabel("Send")
             }
-            .foregroundStyle(model.canSend ? Color.pAccent : Color.pTertiary)
-            .disabled(!model.canSend)
-            .accessibilityLabel("Send")
         }
         .padding(.horizontal)
         .padding(.vertical, 8)
         .readableWidth()
-        .background(.black)
     }
 }
 
