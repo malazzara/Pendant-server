@@ -11,7 +11,7 @@ enum AppTab: Hashable {
 final class AppModel {
     private(set) var pairing: Pairing?
     private(set) var api: any PendantAPI
-    let isDemo: Bool
+    private(set) var isDemo: Bool
 
     var selectedTab: AppTab = .home
     /// Inbox item to scroll to on Home (set when a push notification is tapped).
@@ -56,6 +56,7 @@ final class AppModel {
     func forget() {
         Keychain.delete()
         pairing = nil
+        isDemo = false
         pushRegistered = false
         api = DemoAPI()
     }
@@ -64,7 +65,7 @@ final class AppModel {
     func message(for error: Error) -> String? {
         if error is CancellationError { return nil }
         if let e = error as? APIError, e == .unauthorized {
-            if !isDemo { forget() }
+            forget()
             return nil
         }
         return error.localizedDescription

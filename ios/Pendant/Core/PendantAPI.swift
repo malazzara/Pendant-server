@@ -68,6 +68,8 @@ struct LiveAPI: PendantAPI {
         let data: Data, response: URLResponse
         do {
             (data, response) = try await Self.session.data(for: req)
+        } catch let e as URLError where e.code == .cancelled {
+            throw CancellationError()
         } catch {
             throw APIError.transport((error as? URLError)?.localizedDescription ?? "Can't reach the server.")
         }

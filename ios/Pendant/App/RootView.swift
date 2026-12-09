@@ -28,7 +28,7 @@ struct MainTabView: View {
             Tab("Ask", systemImage: "bubble.left.and.text.bubble.right.fill", value: .ask) { AskView() }
             Tab("Timers", systemImage: "timer", value: .timers) { TimersView() }
             Tab("Memory", systemImage: "brain", value: .memory) { MemoryView() }
-            Tab("Settings", systemImage: "gearshape.fill", value: .settings) { Text("Settings") }
+            Tab("Settings", systemImage: "gearshape.fill", value: .settings) { SettingsView() }
         }
     }
 }
