@@ -36,7 +36,16 @@ final class AppModel {
         }
     }
 
+    /// The running app's model, for intents that open the app (e.g. Talk to Pendant).
+    private(set) static var current: AppModel?
+
     static func launch() -> AppModel {
+        let model = makeModel()
+        current = model
+        return model
+    }
+
+    private static func makeModel() -> AppModel {
         #if DEBUG
         // Simulator helpers: `-demo` uses sample data, `-tab ask|timers|memory|settings` opens a tab.
         let args = ProcessInfo.processInfo.arguments

@@ -153,6 +153,12 @@ Closing the connection early interrupts the answer (the server stops right away)
 
 ## Later
 - Widgets (lock screen: pendant battery + next timer) and a Live Activity for a running job.
-- App Intents / Siri: "Ask Pendant …", "Hand off to Pendant …", "Start a pendant timer".
-- Action Button: hold-to-talk from the lock screen.
+- Action Button: true hold-to-talk from the lock screen (today the Action Button can run
+  "Talk to Pendant", which opens Ask).
+
+## Siri and Shortcuts (done)
+App Shortcuts in `ios/Pendant/Intents/`, no setup needed: "Ask Pendant" (question → answer,
+via `/v1/chat`), "Hand off to Pendant" (`/v1/handoff`), "Start a Pendant timer"
+(`/v1/alarms`), "Talk to Pendant" (opens Ask; good on the Action Button). They read the
+pairing from the Keychain. Phrases are a contract once shipped: add new ones, don't rename.
 - Connectors for QuickBooks and the restaurant POS (server code exists for QuickBooks, parked).
