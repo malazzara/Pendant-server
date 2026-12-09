@@ -504,6 +504,13 @@ void fetchNotes() {
 // ---------------- the audio + network task ----------------
 // ---- streaming upload: connect and send your voice while you are still talking ----
 static WiFiClientSecure talkClient;
+// A question over Wi-Fi needs a secure connection, and setting one up takes ~3 s on this chip.
+// So one is kept ready ("warm") while idle on Wi-Fi: a question uses it at once, and it's
+// renewed before the server would drop it as idle.
+#define WARM_MAX_MS 240000UL
+static uint32_t warmAt = 0;             // when the warm connection was opened (0 = none)
+static volatile bool talkActive = false;
+static volatile uint32_t lastTalkEnd = 0;
 static Client *talkConn = &talkClient;   // this question's connection: Wi-Fi, or the phone (bleTalk)
 volatile size_t recFrames = 0;        // frames captured so far
 volatile bool recDone = false, uploadAbort = false;
@@ -540,10 +547,34 @@ bool writeChunk(const uint8_t *d, size_t n) {   // one piece of a chunked HTTP b
 TaskHandle_t uploaderHandle;
 
 void uploadOnce();
+bool warmUsable() {
+  return warmAt && millis() - warmAt < WARM_MAX_MS && talkClient.connected();
+}
+
+// Keep the warm connection ready (runs in the uploader task, between questions).
+void keepWarm() {
+  bool wanted = !viaPhone() && WiFi.status() == WL_CONNECTED && state == IDLE && !talkHeld && !talkActive &&
+                millis() - lastTalkEnd > 3000;
+  if (!wanted) {
+    if (warmAt && !talkActive) { talkClient.stop(); warmAt = 0; }   // e.g. the phone took over
+    return;
+  }
+  if (warmUsable()) return;
+  if (warmAt) talkClient.stop();
+  warmAt = 0;
+  talkClient.setCACert(LE_ROOT_CAS);
+  talkClient.setHandshakeTimeout(10);
+  uint32_t t0 = millis();
+  if (talkClient.connect(serverHost().c_str(), 443, 8000)) {
+    warmAt = millis();
+    Serial.printf("Connection ready for the next question (%u ms)\n", (unsigned)(millis() - t0));
+  }
+}
+
 void uploaderTask(void *) {   // created once at startup; woken for each question
   for (;;) {
-    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-    uploadOnce();
+    if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000))) uploadOnce();
+    else keepWarm();
   }
 }
 
@@ -558,10 +589,17 @@ void uploadOnce() {
     ok = bleTalk.connect(host.c_str(), 443);
     if (!ok) snprintf(uploadError, sizeof(uploadError), "the phone couldn't reach the server");
   } else {
-    talkClient.setCACert(LE_ROOT_CAS);
-    talkClient.setHandshakeTimeout(10);
-    ok = WiFi.status() == WL_CONNECTED && talkClient.connect(host.c_str(), 443, 8000);
-    if (!ok) talkClient.lastError(uploadError, sizeof(uploadError));
+    if (warmUsable()) {
+      ok = true;   // ready and waiting: no setup delay
+      Serial.println("Using the ready connection");
+    } else {
+      if (warmAt) talkClient.stop();
+      talkClient.setCACert(LE_ROOT_CAS);
+      talkClient.setHandshakeTimeout(10);
+      ok = WiFi.status() == WL_CONNECTED && talkClient.connect(host.c_str(), 443, 8000);
+      if (!ok) talkClient.lastError(uploadError, sizeof(uploadError));
+    }
+    warmAt = 0;   // used up: this question's request closes it
   }
   if (ok) Serial.printf("Connected to server%s in %u ms\n", talkConn == &bleTalk ? " through the phone" : "", (unsigned)(millis() - t0));
   else Serial.printf("Connect failed after %u ms: %s\n", (unsigned)(millis() - t0), uploadError);
@@ -597,6 +635,10 @@ void uploadOnce() {
 bool readLine(String &out, uint32_t timeoutMs) { return readLineFrom(*talkConn, out, timeoutMs); }
 
 void handleTalk() {
+  struct Busy {   // marks a question in progress, on every way out of here
+    Busy() { talkActive = true; }
+    ~Busy() { talkActive = false; lastTalkEnd = millis(); }
+  } busy;
   static int16_t chunk[1024];   // 512 stereo frames = 32 ms
   recFrames = 0; recDone = false; uploadAbort = false; uploadResult = 0;
   bool phone = viaPhone();
