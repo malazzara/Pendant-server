@@ -1093,9 +1093,9 @@ void uiInit() {
   Serial.printf("Screen DMA %s\n", lcdDma ? "on" : "off (blocking transfers)");
 
   lv_init();
-  // Two small buffers in fast DMA memory (2 x 29.8 KB, unchanged): LVGL draws into one while
-  // the other is being sent. Everything else lives in PSRAM.
-  const uint32_t lines = 32;
+  // Two small buffers in fast DMA memory (2 x 14.9 KB): LVGL draws into one while the other is
+  // being sent. Kept small: with Bluetooth on, Wi-Fi and HTTPS encryption need that memory too.
+  const uint32_t lines = 16;
   lv_color_t *b1 = (lv_color_t *)heap_caps_malloc(LCD_WIDTH * lines * sizeof(lv_color_t), MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
   lv_color_t *b2 = (lv_color_t *)heap_caps_malloc(LCD_WIDTH * lines * sizeof(lv_color_t), MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
   lv_disp_draw_buf_init(&drawBuf, b1, b2, LCD_WIDTH * lines);

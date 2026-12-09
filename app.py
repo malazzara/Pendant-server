@@ -493,6 +493,7 @@ async def receive_audio(request: Request, codec: str, live: bool):
     ws = None
     finals: list[str] = []
     reader = None
+    finalized = asyncio.Event()   # Deepgram has sent the last words
     import settings
     deepgram_key = settings.get("DEEPGRAM_API_KEY")
     if deepgram_key and live:
@@ -514,6 +515,8 @@ async def receive_audio(request: Request, codec: str, live: bool):
                     t = d["channel"]["alternatives"][0].get("transcript", "")
                     if t:
                         finals.append(t)
+                    if d.get("from_finalize"):
+                        finalized.set()
         if ws:
             reader = asyncio.create_task(read_results())
 
@@ -532,14 +535,26 @@ async def receive_audio(request: Request, codec: str, live: bool):
     if ws and reader:
         t0 = time.time()
         try:
-            await ws.send(json.dumps({"type": "CloseStream"}))
-            await asyncio.wait_for(reader, 4)
+            # "Finalize" makes Deepgram send the last words at once (~0.3 s); waiting for it to
+            # close the stream instead took ~1.5 s.
+            await ws.send(json.dumps({"type": "Finalize"}))
+            done = asyncio.ensure_future(finalized.wait())
+            await asyncio.wait({done, reader}, timeout=4, return_when=asyncio.FIRST_COMPLETED)
+            done.cancel()
+            if not finalized.is_set():
+                if not reader.done():
+                    raise TimeoutError("no final words from Deepgram")
+                if reader.exception():
+                    raise reader.exception()
             transcript = " ".join(finals).strip()
             print(f"instant transcription: {time.time() - t0:.2f}s after upload", flush=True)
         except Exception as e:
             print(f"instant transcription failed, using Whisper: {e!r}", flush=True)
         finally:
+            if reader and not reader.done():
+                reader.cancel()
             try:
+                await ws.send(json.dumps({"type": "CloseStream"}))
                 await ws.close()
             except Exception:
                 pass
