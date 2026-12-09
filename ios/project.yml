@@ -1,0 +1,58 @@
+name: Pendant
+
+options:
+  bundleIdPrefix: com.lazzara
+  deploymentTarget:
+    iOS: "18.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    SWIFT_STRICT_CONCURRENCY: complete
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"      # bump for every TestFlight upload
+    DEVELOPMENT_TEAM: ""              # Michael's Apple Team ID (developer.apple.com > Account)
+    CODE_SIGN_STYLE: Automatic
+    TARGETED_DEVICE_FAMILY: "1"
+    ENABLE_PREVIEWS: YES
+
+targets:
+  Pendant:
+    type: application
+    platform: iOS
+    sources:
+      - path: Pendant
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.lazzara.pendant
+        PRODUCT_NAME: Pendant
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        INFOPLIST_KEY_CFBundleDisplayName: Pendant
+    entitlements:
+      path: Pendant/Pendant.entitlements
+      properties:
+        aps-environment: development   # Xcode switches this to production when exporting for TestFlight
+    info:
+      path: Pendant/Info.plist
+      properties:
+        CFBundleDisplayName: Pendant
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        UILaunchScreen:
+          UIColorName: LaunchBackground
+        UIUserInterfaceStyle: Dark
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        UIBackgroundModes: [remote-notification]
+        NSCameraUsageDescription: Pendant uses the camera to scan the pairing code shown by your server.
+        ITSAppUsesNonExemptEncryption: false
+
+schemes:
+  Pendant:
+    build:
+      targets:
+        Pendant: all
+    run:
+      config: Debug
+    archive:
+      config: Release

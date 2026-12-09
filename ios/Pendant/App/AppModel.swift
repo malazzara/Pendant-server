@@ -1,0 +1,109 @@
+import SwiftUI
+import UserNotifications
+
+enum AppTab: Hashable {
+    case home, ask, timers, memory, settings
+}
+
+/// App-wide state: pairing, the API to use, the selected tab, and push registration.
+@MainActor
+@Observable
+final class AppModel {
+    private(set) var pairing: Pairing?
+    private(set) var api: any PendantAPI
+    let isDemo: Bool
+
+    var selectedTab: AppTab = .home
+    /// Inbox item to scroll to on Home (set when a push notification is tapped).
+    var focusInboxID: String?
+    /// Bumped when something else changed server data that Home shows (e.g. a push arrived).
+    var refreshToken = 0
+
+    private(set) var pushRegistered = false
+    private var deviceToken: String?
+
+    var isPaired: Bool { pairing != nil || isDemo }
+
+    init(demo: Bool = false) {
+        isDemo = demo
+        if demo {
+            api = DemoAPI()
+        } else if let saved = Keychain.load() {
+            pairing = saved
+            api = LiveAPI(pairing: saved)
+        } else {
+            api = DemoAPI()   // unused until paired
+        }
+    }
+
+    static func launch() -> AppModel {
+        #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("-demo") { return AppModel(demo: true) }
+        #endif
+        return AppModel()
+    }
+
+    // MARK: pairing
+
+    func pair(_ new: Pairing) {
+        Keychain.save(new)
+        pairing = new
+        api = LiveAPI(pairing: new)
+        selectedTab = .home
+        Task { await enablePush() }
+    }
+
+    func forget() {
+        Keychain.delete()
+        pairing = nil
+        pushRegistered = false
+        api = DemoAPI()
+    }
+
+    /// Turns an error into a message to show; a 401 means the token changed, so go back to pairing.
+    func message(for error: Error) -> String? {
+        if error is CancellationError { return nil }
+        if let e = error as? APIError, e == .unauthorized {
+            if !isDemo { forget() }
+            return nil
+        }
+        return error.localizedDescription
+    }
+
+    // MARK: push
+
+    /// Ask for permission, then register with APNs. The token arrives in `didRegister(deviceToken:)`.
+    func enablePush() async {
+        guard pairing != nil else { return }
+        let center = UNUserNotificationCenter.current()
+        let granted = (try? await center.requestAuthorization(options: [.alert, .sound, .badge])) ?? false
+        guard granted else { return }
+        UIApplication.shared.registerForRemoteNotifications()
+    }
+
+    func didRegister(deviceToken data: Data) {
+        deviceToken = data.map { String(format: "%02x", $0) }.joined()
+        Task { await sendDeviceToken() }
+    }
+
+    func sendDeviceToken() async {
+        guard let token = deviceToken, pairing != nil else { return }
+        #if DEBUG
+        let sandbox = true
+        #else
+        let sandbox = false
+        #endif
+        do {
+            _ = try await api.registerPush(token: token, sandbox: sandbox, name: UIDevice.current.name)
+            pushRegistered = true
+        } catch {
+            _ = message(for: error)
+        }
+    }
+
+    func openInbox(_ id: String?) {
+        selectedTab = .home
+        focusInboxID = id
+        refreshToken += 1
+    }
+}
