@@ -2,12 +2,11 @@
 // Runs only on the main loop; the audio/network task talks to it through `state`
 // and the shared data in pendant.ino.
 
-LV_FONT_DECLARE(font_inter_13);
-LV_FONT_DECLARE(font_inter_15);
-LV_FONT_DECLARE(font_inter_17);
+// Type: nothing smaller than 20; 28 for main text, 40 for big words and percentages.
 LV_FONT_DECLARE(font_inter_20);
 LV_FONT_DECLARE(font_inter_24);
-LV_FONT_DECLARE(font_inter_34);
+LV_FONT_DECLARE(font_inter_28);
+LV_FONT_DECLARE(font_inter_40);
 LV_FONT_DECLARE(font_clock_104);
 LV_FONT_DECLARE(font_clock_64);
 LV_FONT_DECLARE(font_icons_26);
@@ -49,7 +48,6 @@ static void prepOrbs() {
 #define COL_TEXT   0xF2F2F2
 #define COL_SOFT   0xB4B4BA
 #define COL_DIM    0x9A9AA0
-#define COL_DIMMER 0x8A8A90
 #define COL_LINE   0x222226
 #define COL_TILE   0x1C1C20
 #define COL_BLUE   0x2F6FE0
@@ -69,7 +67,7 @@ static lv_indev_drv_t indevDrv;
 static lv_obj_t *homeStatus, *homeTime, *homeDate, *homeHint;
 static lv_obj_t *ripple1, *ripple2;
 static lv_obj_t *thinkSub;
-static lv_obj_t *speakQ, *speakA, *speakBox;
+static lv_obj_t *speakA, *speakBox;
 static lv_obj_t *quickStatus, *tileBtn[4], *tileIcon[4], *tileLabel[4], *volSlider, *briSlider;
 static lv_obj_t *setWifiVal, *setSleepVal, *setServerVal, *setAboutVal, *setSoftwareVal;
 static lv_obj_t *updatePctLabel;
@@ -135,6 +133,21 @@ static lv_obj_t *mkCentered(lv_obj_t *p, const char *t, const lv_font_t *f, uint
   return l;
 }
 
+// At most `lines` lines (`gap` px between them); longer text ends in dots.
+static void limitLines(lv_obj_t *l, int lines, int gap) {
+  const lv_font_t *f = lv_obj_get_style_text_font(l, 0);
+  lv_obj_set_style_text_line_space(l, gap, 0);
+  lv_label_set_long_mode(l, LV_LABEL_LONG_DOT);
+  lv_obj_set_height(l, lines * lv_font_get_line_height(f) + (lines - 1) * gap);
+}
+
+// How many pixels tall a text is in a font, wrapped at width w.
+static int textHeight(const char *t, const lv_font_t *f, int w, int gap) {
+  lv_point_t sz;
+  lv_txt_get_size(&sz, t, f, 0, gap, w, LV_TEXT_FLAG_NONE);
+  return sz.y;
+}
+
 static lv_obj_t *mkBox(lv_obj_t *p) {   // plain invisible container
   lv_obj_t *o = lv_obj_create(p);
   lv_obj_remove_style_all(o);
@@ -193,10 +206,11 @@ static void loopZoom(lv_obj_t *o, int z1, int z2, int ms) {
   lv_anim_start(&a);
 }
 
-static const int LISTEN_CY = 186;
+static const int LISTEN_CY = 192;
+static const int LISTEN_D = 140, LISTEN_GROW = 34;   // the listening orb: at rest, and how much your voice adds
 static void rippleExec(void *o, int32_t v) {   // v: 0..1000
   lv_obj_t *r = (lv_obj_t *)o;
-  int size = 196 + 147 * v / 1000;
+  int size = 174 + 147 * v / 1000;
   lv_obj_set_size(r, size, size);
   lv_obj_align(r, LV_ALIGN_TOP_MID, 0, LISTEN_CY - size / 2);
   lv_obj_set_style_border_opa(r, (lv_opa_t)(150 * (1000 - v) / 1000), 0);
@@ -232,9 +246,9 @@ struct OrbLook { const lv_img_dsc_t *img; int d, cy, pulseLo, pulseHi, pulseMs; 
 enum { LOOK_NONE = -1, LOOK_HOME, LOOK_LISTEN, LOOK_THINK, LOOK_SPEAK };
 static const OrbLook LOOKS[] = {
   { &orbImg[ORB_TEAL], 108, 307, 0, 0, 0 },          // home: still (breathing cost a redraw every frame)
-  { &orbImg[ORB_CORAL], 196, LISTEN_CY, 0, 0, 0 },    // listening: follows your voice
-  { &orbImg[ORB_AMBER], 150, 173, 135, 162, 700 },    // thinking: quick pulse
-  { &orbImg[ORB_BLUE], 64, 84, 62, 72, 350 },         // speaking: small, lively
+  { &orbImg[ORB_CORAL], LISTEN_D, LISTEN_CY, 0, 0, 0 },   // listening: follows your voice
+  { &orbImg[ORB_AMBER], 124, 160, 114, 128, 700 },    // thinking: quick pulse
+  { &orbImg[ORB_BLUE], 54, 82, 50, 58, 350 },         // speaking: small, lively
 };
 static lv_obj_t *morphImg[2];
 static int morphFront = 0;
@@ -469,7 +483,7 @@ static lv_obj_t *mkPillButton(lv_obj_t *p, const char *text, uint32_t bg, int y)
   lv_obj_set_style_bg_opa(b, LV_OPA_70, LV_STATE_PRESSED);
   lv_obj_add_flag(b, LV_OBJ_FLAG_CLICKABLE);
   lv_obj_align(b, LV_ALIGN_TOP_MID, 0, y);
-  lv_obj_t *l = mkLabel(b, text, &font_inter_17, 0xFFFFFF);
+  lv_obj_t *l = mkLabel(b, text, &font_inter_20, 0xFFFFFF);
   lv_obj_center(l);
   return b;
 }
@@ -674,7 +688,9 @@ static void touchCb(lv_indev_drv_t *drv, lv_indev_data_t *data) {
     }
     // A swipe happens as soon as the finger has clearly moved one way, not when it lifts.
     int dx = lastX - px0, dy = lastY - py0;
-    if (!holdStarted && !swipeFired && !gestureBlocked && max(abs(dx), abs(dy)) >= 40) {
+    // The bars in quick settings keep the touch, except for a clear swipe up (sliderCb undoes the bar).
+    bool offBar = cur == S_QUICK && dy <= -40 && -dy > 2 * abs(dx);
+    if (!holdStarted && !swipeFired && (!gestureBlocked || offBar) && max(abs(dx), abs(dy)) >= 40) {
       swipeFired = true;
       pendingSwipe = abs(dy) > abs(dx) ? (dy > 0 ? 2 : 1) : (dx > 0 ? 4 : 3);
     }
@@ -695,10 +711,12 @@ static void touchCb(lv_indev_drv_t *drv, lv_indev_data_t *data) {
 static void buildHome() {
   lv_obj_t *s = scr[S_HOME] = newScreen();
   mkPill(s, 34);
-  homeStatus = mkCentered(s, "", &font_inter_15, COL_DIM, 52, 300);
+  homeStatus = mkCentered(s, "", &font_inter_20, COL_DIM, 48, 270);
+  limitLines(homeStatus, 1, 0);
   homeTime = mkCentered(s, "--:--", &font_clock_104, COL_TEXT, 80, 400);
   homeDate = mkCentered(s, "", &font_inter_20, COL_SOFT, 196, 340);
-  homeHint = mkCentered(s, "Starting...", &font_inter_15, COL_DIM, 379, 300);
+  homeHint = mkCentered(s, "Starting...", &font_inter_20, COL_DIM, 376, 290);
+  limitLines(homeHint, 1, 0);
   mkPill(s, 432);
 }
 
@@ -706,36 +724,32 @@ static void buildListen() {
   lv_obj_t *s = scr[S_LISTEN] = newScreen();
   ripple1 = mkRipple(s, 0);
   ripple2 = mkRipple(s, 800);
-  mkCentered(s, "Listening", &font_inter_24, COL_TEXT, 324, 300);
-  mkCentered(s, "Let go to send", &font_inter_15, COL_DIM, 362, 300);
+  mkCentered(s, "Listening", &font_inter_28, COL_TEXT, 306, 300);
+  mkCentered(s, "Let go to send", &font_inter_20, COL_DIM, 348, 300);
 }
 
 static void buildThink() {
   lv_obj_t *s = scr[S_THINK] = newScreen();
-  mkCentered(s, "Thinking", &font_inter_24, COL_TEXT, 284, 300);
-  thinkSub = mkCentered(s, "", &font_inter_15, COL_DIM, 322, 300);
-  lv_label_set_long_mode(thinkSub, LV_LABEL_LONG_DOT);
-  lv_obj_set_height(thinkSub, 44);
+  mkCentered(s, "Thinking", &font_inter_28, COL_TEXT, 252, 300);
+  thinkSub = mkCentered(s, "", &font_inter_20, COL_SOFT, 298, 290);
+  limitLines(thinkSub, 3, 4);
 }
-
 
 static void buildSpeak() {
   lv_obj_t *s = scr[S_SPEAK] = newScreen();
-  speakQ = mkCentered(s, "", &font_inter_15, COL_DIMMER, 130, 290);
-  lv_label_set_long_mode(speakQ, LV_LABEL_LONG_DOT);
-  lv_obj_set_height(speakQ, 20);
   speakBox = mkBox(s);
-  lv_obj_set_size(speakBox, 334, 224);
-  lv_obj_align(speakBox, LV_ALIGN_TOP_MID, 0, 162);
+  lv_obj_set_size(speakBox, 320, 6 * lv_font_get_line_height(&font_inter_28) + 5 * 5);   // six lines
+  lv_obj_align(speakBox, LV_ALIGN_TOP_MID, 0, 134);
   lv_obj_set_scrollbar_mode(speakBox, LV_SCROLLBAR_MODE_OFF);
   lv_obj_set_scroll_dir(speakBox, LV_DIR_VER);
   lv_obj_clear_flag(speakBox, LV_OBJ_FLAG_CLICKABLE);
-  speakA = mkLabel(speakBox, "", &font_inter_20, COL_TEXT);
-  lv_obj_set_width(speakA, 330);
+  speakA = mkLabel(speakBox, "", &font_inter_28, COL_TEXT);
+  lv_obj_set_width(speakA, 316);
+  lv_obj_align(speakA, LV_ALIGN_TOP_MID, 0, 0);
   lv_obj_set_style_text_align(speakA, LV_TEXT_ALIGN_CENTER, 0);
-  lv_obj_set_style_text_line_space(speakA, 6, 0);
+  lv_obj_set_style_text_line_space(speakA, 5, 0);
   lv_label_set_long_mode(speakA, LV_LABEL_LONG_WRAP);
-  mkCentered(s, "Tap to stop", &font_inter_13, COL_DIMMER, 408, 200);
+  mkCentered(s, "Tap to stop", &font_inter_20, COL_DIM, 378, 200);
 }
 
 static void refreshTiles() {
@@ -750,6 +764,7 @@ static void refreshTiles() {
 }
 
 static void tileCb(lv_event_t *e) {
+  if (swipeFired) return;   // the end of a swipe isn't a tap
   int i = (int)(intptr_t)lv_event_get_user_data(e);
   if (i == 0) go(S_WIFI, LV_SCR_LOAD_ANIM_MOVE_LEFT);
   else if (i == 1) { setMic = !setMic; saveFlag("mic", setMic); refreshTiles(); }
@@ -760,7 +775,9 @@ static void tileCb(lv_event_t *e) {
 static void sliderCb(lv_event_t *e) {
   lv_obj_t *sl = lv_event_get_target(e);
   lv_event_code_t code = lv_event_get_code(e);
-  if (code == LV_EVENT_PRESSED) { gestureBlocked = true; return; }
+  static int before = 0;
+  if (code == LV_EVENT_PRESSED) { gestureBlocked = true; before = sl == volSlider ? setVolume : setBrightness; return; }
+  if (swipeFired) lv_slider_set_value(sl, before, LV_ANIM_OFF);   // it was a swipe that started on the bar
   int v = lv_slider_get_value(sl);
   if (sl == volSlider) {
     setVolume = v;
@@ -773,70 +790,65 @@ static void sliderCb(lv_event_t *e) {
   }
 }
 
+// A wide bar you drag, with its name inside.
 static lv_obj_t *mkSlider(lv_obj_t *p, const char *name, int y, int minV, int maxV, int val) {
-  lv_obj_t *l = mkLabel(p, name, &font_inter_13, COL_DIM);
-  lv_obj_align(l, LV_ALIGN_TOP_LEFT, 83, y + 10);
   lv_obj_t *sl = lv_slider_create(p);
-  lv_obj_set_size(sl, 210, 36);
-  lv_obj_align(sl, LV_ALIGN_TOP_LEFT, 173, y);
+  lv_obj_set_size(sl, 300, 52);
+  lv_obj_align(sl, LV_ALIGN_TOP_LEFT, 83, y);
   lv_slider_set_range(sl, minV, maxV);
   lv_slider_set_value(sl, val, LV_ANIM_OFF);
   lv_obj_set_style_bg_color(sl, lv_color_hex(0x26262B), LV_PART_MAIN);
   lv_obj_set_style_bg_opa(sl, LV_OPA_COVER, LV_PART_MAIN);
-  lv_obj_set_style_radius(sl, 18, LV_PART_MAIN);
-  lv_obj_set_style_bg_color(sl, lv_color_hex(0x3A3A44), LV_PART_INDICATOR);
-  lv_obj_set_style_radius(sl, 18, LV_PART_INDICATOR);
-  lv_obj_set_style_bg_color(sl, lv_color_hex(COL_TEXT), LV_PART_KNOB);
+  lv_obj_set_style_radius(sl, 26, LV_PART_MAIN);
+  lv_obj_set_style_bg_color(sl, lv_color_hex(0x4A4A55), LV_PART_INDICATOR);
+  lv_obj_set_style_radius(sl, 0, LV_PART_INDICATOR);   // a straight edge; the bar's round ends still cut it
+  lv_obj_set_style_bg_opa(sl, LV_OPA_TRANSP, LV_PART_KNOB);
   lv_obj_set_style_pad_all(sl, 0, LV_PART_KNOB);
   lv_obj_set_style_shadow_width(sl, 0, LV_PART_KNOB);
   lv_obj_add_event_cb(sl, sliderCb, LV_EVENT_PRESSED, nullptr);
   lv_obj_add_event_cb(sl, sliderCb, LV_EVENT_VALUE_CHANGED, nullptr);
   lv_obj_add_event_cb(sl, sliderCb, LV_EVENT_RELEASED, nullptr);
+  lv_obj_t *l = mkLabel(p, name, &font_inter_20, COL_TEXT);
+  lv_obj_align(l, LV_ALIGN_TOP_LEFT, 107, y + 14);
   return sl;
 }
 
 static void buildQuick() {
   lv_obj_t *s = scr[S_QUICK] = newScreen();
-  quickStatus = mkCentered(s, "", &font_inter_15, COL_DIM, 40, 300);
-  for (int i = 0; i < 4; i++) {
-    int cx = 71 + 32 + i * 86;   // four 64 px tiles across 324 px
+  quickStatus = mkCentered(s, "", &font_inter_20, COL_SOFT, 50, 270);
+  limitLines(quickStatus, 1, 0);
+  for (int i = 0; i < 4; i++) {   // four wide buttons, two by two
     tileBtn[i] = mkBox(s);
-    lv_obj_set_size(tileBtn[i], 64, 64);
-    lv_obj_set_style_radius(tileBtn[i], LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_size(tileBtn[i], 155, 69);
+    lv_obj_set_style_radius(tileBtn[i], 34, 0);
     lv_obj_set_style_bg_opa(tileBtn[i], LV_OPA_COVER, 0);
     lv_obj_set_style_bg_opa(tileBtn[i], LV_OPA_70, LV_STATE_PRESSED);
     lv_obj_add_flag(tileBtn[i], LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_align(tileBtn[i], LV_ALIGN_TOP_LEFT, cx - 32, 76);
+    lv_obj_align(tileBtn[i], LV_ALIGN_TOP_LEFT, 74 + (i % 2) * 163, 88 + (i / 2) * 77);
     lv_obj_add_event_cb(tileBtn[i], tileCb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
     tileIcon[i] = mkLabel(tileBtn[i], "", &font_icons_26, COL_TEXT);
-    lv_obj_center(tileIcon[i]);
-    tileLabel[i] = mkLabel(s, "", &font_inter_13, COL_TEXT);
-    lv_obj_set_width(tileLabel[i], 84);
-    lv_obj_set_style_text_align(tileLabel[i], LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_align(tileLabel[i], LV_ALIGN_TOP_LEFT, cx - 42, 146);
+    lv_obj_align(tileIcon[i], LV_ALIGN_CENTER, 35 - 155 / 2, 0);
+    tileLabel[i] = mkLabel(tileBtn[i], "", &font_inter_20, COL_TEXT);
+    lv_obj_align(tileLabel[i], LV_ALIGN_TOP_LEFT, 58, 22);
   }
-  volSlider = mkSlider(s, "Volume", 190, 0, 100, setVolume);
-  briSlider = mkSlider(s, "Brightness", 240, 10, 100, setBrightness);
+  volSlider = mkSlider(s, "Volume", 252, 0, 100, setVolume);
+  briSlider = mkSlider(s, "Brightness", 312, 10, 100, setBrightness);
   // Tap to go back home (swiping up still works too).
   lv_obj_t *home = mkBox(s);
   lv_obj_set_size(home, 44, 44);
-  lv_obj_set_style_radius(home, LV_RADIUS_CIRCLE, 0);
-  lv_obj_set_style_bg_color(home, lv_color_hex(COL_TILE), 0);
-  lv_obj_set_style_bg_opa(home, LV_OPA_COVER, 0);
-  lv_obj_set_style_bg_opa(home, LV_OPA_60, LV_STATE_PRESSED);
+  lv_obj_set_style_opa(home, LV_OPA_60, LV_STATE_PRESSED);
   lv_obj_add_flag(home, LV_OBJ_FLAG_CLICKABLE);
-  lv_obj_set_ext_click_area(home, 14);
-  lv_obj_align(home, LV_ALIGN_TOP_MID, 0, 318);
+  lv_obj_set_ext_click_area(home, 10);   // reaches up to the brightness bar, not over it
+  lv_obj_align(home, LV_ALIGN_TOP_MID, 0, 398 - 22);
   lv_obj_add_event_cb(home, [](lv_event_t *) { go(S_HOME, LV_SCR_LOAD_ANIM_MOVE_TOP); }, LV_EVENT_CLICKED, nullptr);
-  static lv_point_t chevron[] = { { 0, 8 }, { 8, 0 }, { 16, 8 } };   // "up" chevron
+  static lv_point_t chevron[] = { { 0, 9 }, { 9, 0 }, { 18, 9 } };   // "up" chevron
   lv_obj_t *ch = lv_line_create(home);
   lv_line_set_points(ch, chevron, 3);
   lv_obj_set_style_line_width(ch, 3, 0);
-  lv_obj_set_style_line_color(ch, lv_color_hex(COL_TEXT), 0);
+  lv_obj_set_style_line_color(ch, lv_color_hex(COL_DIM), 0);
   lv_obj_set_style_line_rounded(ch, true, 0);
   lv_obj_clear_flag(ch, LV_OBJ_FLAG_CLICKABLE);
-  lv_obj_align(ch, LV_ALIGN_CENTER, 0, -2);
-  mkPill(s, 432);
+  lv_obj_align(ch, LV_ALIGN_CENTER, 0, 0);
 }
 
 static lv_obj_t *mkHeader(lv_obj_t *s, const char *title, lv_event_cb_t backCb) {
@@ -858,11 +870,16 @@ static lv_obj_t *mkHeader(lv_obj_t *s, const char *title, lv_event_cb_t backCb) 
 
 static lv_obj_t *addSettingRow(lv_obj_t *list, const char *name, const char *value, lv_event_cb_t cb) {
   lv_obj_t *r = mkRow(list);
-  lv_obj_t *n = mkLabel(r, name, &font_inter_17, COL_TEXT);
+  lv_obj_t *n = mkLabel(r, name, &font_inter_20, COL_TEXT);
   lv_obj_align(n, LV_ALIGN_LEFT_MID, 0, 0);
-  lv_obj_t *v = mkLabel(r, value, &font_inter_15, COL_DIMMER);
+  lv_obj_t *v = mkLabel(r, value, &font_inter_20, COL_DIM);
+  lv_point_t nw;
+  lv_txt_get_size(&nw, name, &font_inter_20, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+  lv_obj_set_width(v, 300 - nw.x);
+  lv_obj_set_style_text_align(v, LV_TEXT_ALIGN_RIGHT, 0);
+  limitLines(v, 1, 0);
   lv_obj_align(v, LV_ALIGN_RIGHT_MID, 0, 0);
-  if (cb) lv_obj_add_event_cb(r, cb, LV_EVENT_CLICKED, nullptr);
+  if (cb) lv_obj_add_event_cb(r, [](lv_event_t *e) { if (!swipeFired) ((lv_event_cb_t)lv_event_get_user_data(e))(e); }, LV_EVENT_CLICKED, (void *)cb);
   else lv_obj_clear_flag(r, LV_OBJ_FLAG_CLICKABLE);
   return v;
 }
@@ -963,7 +980,7 @@ static void buildPair() {
   lv_obj_set_style_bg_opa(pairCard, LV_OPA_COVER, 0);
   lv_obj_clear_flag(pairCard, LV_OBJ_FLAG_SCROLLABLE);
   lv_obj_align(pairCard, LV_ALIGN_TOP_MID, 0, 112);
-  mkCentered(s, "In the Pendant app, tap Scan pairing code", &font_inter_15, COL_DIM, 372, 280);
+  mkCentered(s, "In the Pendant app, tap Scan pairing code", &font_inter_20, COL_DIM, 368, 250);
 }
 
 static void refreshWifiList() {
@@ -971,21 +988,21 @@ static void refreshWifiList() {
   std::vector<String> nets = knownNetworks();
   String connected = WiFi.status() == WL_CONNECTED ? WiFi.SSID() : String("");
   if (nets.empty()) {
-    lv_obj_t *l = mkLabel(wifiList, "No saved networks yet.", &font_inter_15, COL_DIM);
+    lv_obj_t *l = mkLabel(wifiList, "No saved networks yet.", &font_inter_20, COL_DIM);
     lv_obj_set_style_pad_top(l, 12, 0);
   }
   for (auto &n : nets) {
     lv_obj_t *r = mkRow(wifiList);
     lv_obj_clear_flag(r, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_t *name = mkLabel(r, n.c_str(), &font_inter_17, COL_TEXT);
-    lv_label_set_long_mode(name, LV_LABEL_LONG_DOT);
-    lv_obj_set_width(name, 210);
-    lv_obj_align(name, LV_ALIGN_LEFT_MID, 0, 0);
+    lv_obj_t *name = mkLabel(r, n.c_str(), &font_inter_20, COL_TEXT);
+    lv_obj_set_width(name, 300);
+    limitLines(name, 1, 0);
+    lv_obj_align(name, LV_ALIGN_TOP_LEFT, 0, 0);
     bool isOn = n == connected;
     bool phone = isPhone(n);
     const char *tag = isOn ? (phone ? "Connected \xC2\xB7 phone" : "Connected") : (phone ? "Phone" : "Saved");
-    lv_obj_t *st = mkLabel(r, tag, &font_inter_13, isOn ? COL_GREEN : phone ? COL_LINK : COL_DIMMER);
-    lv_obj_align(st, LV_ALIGN_RIGHT_MID, 0, 0);
+    lv_obj_t *st = mkLabel(r, tag, &font_inter_20, isOn ? COL_GREEN : phone ? COL_LINK : COL_DIM);
+    lv_obj_align(st, LV_ALIGN_TOP_LEFT, 0, 26);
   }
 }
 
@@ -1000,18 +1017,18 @@ static void buildWifi() {
 static void buildSetup() {
   lv_obj_t *s = scr[S_SETUP] = newScreen();
   lv_obj_t *c = mkBox(s);
-  lv_obj_set_size(c, 76, 76);
+  lv_obj_set_size(c, 60, 60);
   lv_obj_set_style_radius(c, LV_RADIUS_CIRCLE, 0);
   lv_obj_set_style_bg_color(c, lv_color_hex(0x10213F), 0);
   lv_obj_set_style_bg_opa(c, LV_OPA_COVER, 0);
-  lv_obj_align(c, LV_ALIGN_TOP_MID, 0, 68);
+  lv_obj_align(c, LV_ALIGN_TOP_MID, 0, 36);
   lv_obj_t *ic = mkLabel(c, ICON_WIFI, &font_icons_26, COL_LINK);
   lv_obj_center(ic);
-  mkCentered(s, "Wi-Fi setup", &font_inter_24, COL_TEXT, 164, 300);
-  mkCentered(s, "On your phone, join the Wi-Fi network", &font_inter_15, COL_SOFT, 204, 300);
-  mkCentered(s, SETUP_AP_NAME, &font_inter_20, COL_LINK, 250, 300);
-  mkCentered(s, "A setup page opens. Pick a network and enter its password.", &font_inter_15, COL_DIM, 282, 290);
-  lv_obj_t *b = mkPillButton(s, "Cancel", COL_TILE, 338);
+  mkCentered(s, "Wi-Fi setup", &font_inter_28, COL_TEXT, 104, 300);
+  mkCentered(s, "On your phone, join the Wi-Fi network", &font_inter_20, COL_SOFT, 146, 260);
+  mkCentered(s, SETUP_AP_NAME, &font_inter_28, COL_LINK, 202, 340);
+  mkCentered(s, "A setup page opens. Pick a network and enter its password.", &font_inter_20, COL_DIM, 246, 320);
+  lv_obj_t *b = mkPillButton(s, "Cancel", COL_TILE, 342);
   // Leave at once: the Wi-Fi task closes the hotspot when it can (it may still be scanning).
   lv_obj_add_event_cb(b, [](lv_event_t *) { portalCloseRequest = true; go(S_HOME, LV_SCR_LOAD_ANIM_FADE_ON); }, LV_EVENT_CLICKED, nullptr);
 }
@@ -1034,7 +1051,7 @@ static void refreshHistory() {
   std::vector<HistoryItem> items = historyItems;
   xSemaphoreGive(dataLock);
   if (items.empty()) {
-    lv_obj_t *l = mkLabel(histList, historyReady ? "No conversations yet." : "Loading...", &font_inter_15, COL_DIM);
+    lv_obj_t *l = mkLabel(histList, historyReady ? "No conversations yet." : "Loading...", &font_inter_20, COL_DIM);
     lv_obj_set_width(l, lv_pct(100));
     lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_pad_top(l, 40, 0);
@@ -1042,18 +1059,14 @@ static void refreshHistory() {
   }
   for (size_t i = 0; i < items.size(); i++) {
     lv_obj_t *r = mkRow(histList);
-    lv_obj_t *q = mkLabel(r, items[i].q.c_str(), &font_inter_17, COL_TEXT);
-    lv_label_set_long_mode(q, LV_LABEL_LONG_DOT);
-    lv_obj_set_size(q, 236, 22);
+    lv_obj_t *q = mkLabel(r, items[i].q.c_str(), &font_inter_20, COL_TEXT);
+    lv_obj_set_width(q, 322);
+    limitLines(q, 1, 0);
     lv_obj_align(q, LV_ALIGN_TOP_LEFT, 0, 0);
-    lv_obj_t *w = mkLabel(r, whenText(items[i].t).c_str(), &font_inter_13, COL_DIMMER);
-    lv_obj_align(w, LV_ALIGN_TOP_RIGHT, 0, 3);
-    lv_obj_t *a = mkLabel(r, items[i].a.c_str(), &font_inter_15, COL_DIM);
-    lv_label_set_long_mode(a, LV_LABEL_LONG_DOT);
-    lv_obj_set_size(a, 322, 40);
-    lv_obj_align(a, LV_ALIGN_TOP_LEFT, 0, 26);
-    lv_obj_set_height(r, 66 + 24);
-    lv_obj_add_event_cb(r, [](lv_event_t *e) { openDetail((int)(intptr_t)lv_event_get_user_data(e)); }, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+    lv_obj_t *w = mkLabel(r, whenText(items[i].t).c_str(), &font_inter_20, COL_DIM);
+    lv_obj_align(w, LV_ALIGN_TOP_LEFT, 0, 28);
+    lv_obj_set_height(r, 52 + 24);
+    lv_obj_add_event_cb(r, [](lv_event_t *e) { if (!swipeFired) openDetail((int)(intptr_t)lv_event_get_user_data(e)); }, LV_EVENT_CLICKED, (void *)(intptr_t)i);
   }
 }
 
@@ -1067,17 +1080,17 @@ static void buildHistory() {
 static void buildDetail() {
   lv_obj_t *s = scr[S_DETAIL] = newScreen();
   detailWhen = mkHeader(s, "", [](lv_event_t *) { go(S_HISTORY, LV_SCR_LOAD_ANIM_MOVE_RIGHT); });
-  lv_obj_set_style_text_font(detailWhen, &font_inter_13, 0);
-  lv_obj_set_style_text_color(detailWhen, lv_color_hex(COL_DIMMER), 0);
-  lv_obj_align(detailWhen, LV_ALIGN_TOP_LEFT, 152, 71);
+  lv_obj_set_style_text_font(detailWhen, &font_inter_20, 0);
+  lv_obj_set_style_text_color(detailWhen, lv_color_hex(COL_DIM), 0);
+  lv_obj_align(detailWhen, LV_ALIGN_TOP_LEFT, 152, 66);
   detailBox = mkScrollList(s, 112, 320, 288);
   lv_obj_set_style_pad_row(detailBox, 12, 0);
-  detailQ = mkLabel(detailBox, "", &font_inter_15, COL_DIM);
+  detailQ = mkLabel(detailBox, "", &font_inter_20, COL_DIM);
   lv_obj_set_width(detailQ, 316);
   lv_label_set_long_mode(detailQ, LV_LABEL_LONG_WRAP);
-  detailA = mkLabel(detailBox, "", &font_inter_20, COL_TEXT);
+  detailA = mkLabel(detailBox, "", &font_inter_28, COL_TEXT);
   lv_obj_set_width(detailA, 316);
-  lv_obj_set_style_text_line_space(detailA, 6, 0);
+  lv_obj_set_style_text_line_space(detailA, 5, 0);
   lv_label_set_long_mode(detailA, LV_LABEL_LONG_WRAP);
 }
 
@@ -1087,7 +1100,7 @@ static void refreshNotes() {
   std::vector<NoteItem> items = noteItems;
   xSemaphoreGive(dataLock);
   if (items.empty()) {
-    lv_obj_t *l = mkLabel(notesList, notesReady ? "Nothing saved yet." : "Loading...", &font_inter_15, COL_DIM);
+    lv_obj_t *l = mkLabel(notesList, notesReady ? "Nothing saved yet." : "Loading...", &font_inter_20, COL_DIM);
     lv_obj_set_width(l, lv_pct(100));
     lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_pad_top(l, 40, 0);
@@ -1107,10 +1120,10 @@ static void refreshNotes() {
     lv_obj_align(col, LV_ALIGN_TOP_LEFT, 22, 0);
     lv_obj_set_flex_flow(col, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_style_pad_row(col, 3, 0);
-    lv_obj_t *t = mkLabel(col, items[i].text.c_str(), &font_inter_17, COL_TEXT);
+    lv_obj_t *t = mkLabel(col, items[i].text.c_str(), &font_inter_20, COL_TEXT);
     lv_obj_set_width(t, 290);
     lv_label_set_long_mode(t, LV_LABEL_LONG_WRAP);
-    lv_obj_t *m = mkLabel(col, items[i].meta.c_str(), &font_inter_13, COL_DIMMER);
+    lv_obj_t *m = mkLabel(col, items[i].meta.c_str(), &font_inter_20, COL_DIM);
     lv_obj_set_width(m, 290);
     lv_obj_set_height(r, LV_SIZE_CONTENT);
   }
@@ -1119,8 +1132,8 @@ static void refreshNotes() {
 static void buildNotes() {
   lv_obj_t *s = scr[S_NOTES] = newScreen();
   mkCentered(s, "Notes", &font_inter_24, COL_TEXT, 50, 300);
-  mkCentered(s, "Say \xE2\x80\x9Cremember that\xE2\x80\xA6\xE2\x80\x9D to add one", &font_inter_13, COL_DIMMER, 82, 300);
-  notesList = mkScrollList(s, 106, 320, 280);
+  mkCentered(s, "Say \xE2\x80\x9Cremember that\xE2\x80\xA6\xE2\x80\x9D to add one", &font_inter_20, COL_DIM, 82, 330);
+  notesList = mkScrollList(s, 114, 320, 280);
 }
 
 static void buildCharging() {
@@ -1138,36 +1151,52 @@ static void buildCharging() {
   lv_obj_set_style_arc_color(chargeArc, lv_color_hex(COL_TILE), LV_PART_MAIN);
   lv_obj_set_style_arc_width(chargeArc, 10, LV_PART_INDICATOR);
   lv_obj_set_style_arc_color(chargeArc, lv_color_hex(COL_GREEN), LV_PART_INDICATOR);
-  chargePct = mkCentered(s, "", &font_inter_34, COL_TEXT, 248, 140);
-  chargeState = mkCentered(s, "Charging", &font_inter_15, COL_GREEN, 292, 140);
+  chargePct = mkCentered(s, "", &font_inter_40, COL_TEXT, 238, 140);
+  chargeState = mkCentered(s, "Charging", &font_inter_20, COL_GREEN, 288, 140);
 }
 
 static void buildUpdate() {
   lv_obj_t *s = scr[S_UPDATE] = newScreen();
   lv_obj_t *o = mkOrb(s, &orbImg[ORB_BLUE], 110, 160);
   loopZoom(o, orbZoom(100), orbZoom(118), 900);
-  mkCentered(s, "Updating", &font_inter_24, COL_TEXT, 250, 300);
-  updatePctLabel = mkCentered(s, "0%", &font_inter_34, COL_TEXT, 290, 200);
-  mkCentered(s, "It restarts by itself when done.", &font_inter_15, COL_DIM, 346, 300);
+  mkCentered(s, "Updating", &font_inter_28, COL_TEXT, 248, 300);
+  updatePctLabel = mkCentered(s, "0%", &font_inter_40, COL_TEXT, 286, 200);
+  mkCentered(s, "It restarts by itself when done.", &font_inter_20, COL_DIM, 346, 330);
 }
 
 static void buildMessage() {
   lv_obj_t *s = scr[S_MESSAGE] = newScreen();
   mkOrb(s, &orbImg[ORB_CORAL], 64, 110);
-  mkCentered(s, "Something went wrong", &font_inter_24, COL_TEXT, 170, 320);
-  msgText = mkCentered(s, "", &font_inter_17, COL_SOFT, 212, 300);
-  mkCentered(s, "Tap to dismiss", &font_inter_13, COL_DIMMER, 400, 200);
+  mkCentered(s, "Something went wrong", &font_inter_28, COL_TEXT, 158, 340);
+  msgText = mkCentered(s, "", &font_inter_28, COL_SOFT, 206, 340);
+  mkCentered(s, "Tap to dismiss", &font_inter_20, COL_DIM, 378, 200);
 }
 
 static void buildAlert() {
   lv_obj_t *s = scr[S_ALERT] = newScreen();
-  alertOrb = mkOrb(s, &orbImg[ORB_AMBER], 120, 130);
-  loopZoom(alertOrb, orbZoom(104), orbZoom(128), 600);
-  alertTitleLbl = mkCentered(s, "", &font_inter_24, COL_TEXT, 210, 320);
-  alertTextLbl = mkCentered(s, "", &font_inter_20, COL_SOFT, 252, 320);
-  lv_label_set_long_mode(alertTextLbl, LV_LABEL_LONG_DOT);
-  lv_obj_set_height(alertTextLbl, 110);
-  alertHint = mkCentered(s, "", &font_inter_13, COL_DIMMER, 392, 260);
+  alertOrb = mkOrb(s, &orbImg[ORB_AMBER], 84, 104);
+  loopZoom(alertOrb, orbZoom(78), orbZoom(90), 600);
+  alertTitleLbl = mkCentered(s, "", &font_inter_40, COL_TEXT, 166, 380);
+  alertTextLbl = mkCentered(s, "", &font_inter_28, COL_SOFT, 230, 320);
+  limitLines(alertTextLbl, 3, 4);
+  alertHint = mkCentered(s, "", &font_inter_20, COL_DIM, 368, 250);
+}
+
+// "Time's up" is big. A longer title (a finished job's name) goes on two lines of 28 instead.
+static void setAlertTitle(const char *t) {
+  bool big = textHeight(t, &font_inter_40, 380, 0) <= lv_font_get_line_height(&font_inter_40);
+  lv_obj_set_style_text_font(alertTitleLbl, big ? &font_inter_40 : &font_inter_28, 0);
+  limitLines(alertTitleLbl, big ? 1 : 2, 0);
+  lv_label_set_text(alertTitleLbl, t);
+  lv_obj_align(alertTitleLbl, LV_ALIGN_TOP_MID, 0, big ? 166 : 156);
+}
+
+// The error in 28, or in 20 if it's too long for that.
+static void setMessage(const char *t) {
+  bool big = textHeight(t, &font_inter_28, 340, 4) <= 4 * lv_font_get_line_height(&font_inter_28) + 3 * 4;
+  lv_obj_set_style_text_font(msgText, big ? &font_inter_28 : &font_inter_20, 0);
+  limitLines(msgText, big ? 4 : 5, 4);
+  lv_label_set_text(msgText, t);
 }
 
 static void enterScreen(Scr s) {
@@ -1183,7 +1212,6 @@ static void enterScreen(Scr s) {
     case S_NOTES: notesReady = false; wantNotes = true; refreshNotes(); break;
     case S_SPEAK: {
       xSemaphoreTake(dataLock, portMAX_DELAY);
-      lv_label_set_text(speakQ, questionText.c_str());
       lv_label_set_text(speakA, answerText.c_str());
       xSemaphoreGive(dataLock);
       lv_obj_scroll_to_y(speakBox, 0, LV_ANIM_OFF);
@@ -1191,7 +1219,7 @@ static void enterScreen(Scr s) {
     }
     case S_MESSAGE: {
       xSemaphoreTake(dataLock, portMAX_DELAY);
-      lv_label_set_text(msgText, errorText.c_str());
+      setMessage(errorText.c_str());
       xSemaphoreGive(dataLock);
       break;
     }
@@ -1200,11 +1228,12 @@ static void enterScreen(Scr s) {
       bool job = alertKind == 2 || brief;   // both are read out when you tap
       xSemaphoreTake(dataLock, portMAX_DELAY);
       String title = alertKind == 2 ? String("Done: ") + alertTitle : alertTitle;
-      lv_label_set_text(alertTitleLbl, title.c_str());
+      setAlertTitle(title.c_str());
       lv_label_set_text(alertTextLbl, alertText.c_str());
       xSemaphoreGive(dataLock);
       lv_img_set_src(alertOrb, brief || alertKind == 4 ? &orbImg[ORB_TEAL] : job ? &orbImg[ORB_BLUE] : &orbImg[ORB_AMBER]);
-      lv_label_set_text(alertHint, job ? "Tap to hear it  \xC2\xB7  swipe to dismiss" : "Tap to dismiss");
+      lv_label_set_text(alertHint, job ? "Tap to hear it\nSwipe to dismiss" : "Tap to dismiss");
+      lv_obj_align(alertHint, LV_ALIGN_TOP_MID, 0, job ? 352 : 368);
       break;
     }
     default: break;
@@ -1238,7 +1267,7 @@ void uiInit() {
   dispDrv.monitor_cb = monitorCb;
   dispDrv.draw_buf = &drawBuf;
   lv_disp_t *disp = lv_disp_drv_register(&dispDrv);
-  lv_theme_t *th = lv_theme_default_init(disp, lv_color_hex(COL_BLUE), lv_color_hex(0xFF6252), true, &font_inter_15);
+  lv_theme_t *th = lv_theme_default_init(disp, lv_color_hex(COL_BLUE), lv_color_hex(0xFF6252), true, &font_inter_20);
   lv_disp_set_theme(disp, th);
 
   lv_indev_drv_init(&indevDrv);
@@ -1351,7 +1380,6 @@ void uiLoop() {
     xSemaphoreGive(dataLock);
     String quoted = q.length() ? String("\xE2\x80\x9C") + q + "\xE2\x80\x9D" : String("");
     lv_label_set_text(thinkSub, quoted.c_str());
-    lv_label_set_text(speakQ, q.c_str());
   }
   if (replyEpoch != seenA && cur == S_SPEAK) {
     seenA = replyEpoch;
@@ -1366,7 +1394,7 @@ void uiLoop() {
   // the listening orb follows your voice
   if (cur == S_LISTEN) {
     levelSmooth = levelSmooth * 0.7f + micLevel * 0.3f;
-    if (!morphMoving) orbSetZoom(morphImg[morphFront], orbZoom(186 + (int)(levelSmooth * 46)));
+    if (!morphMoving) orbSetZoom(morphImg[morphFront], orbZoom(LISTEN_D + (int)(levelSmooth * LISTEN_GROW)));
   }
 
   // pairing code: back to Settings after a minute; free it once its screen is gone
@@ -1399,7 +1427,7 @@ void uiLoop() {
     String net = bleLinked() ? String("Phone \xC2\xB7 Bluetooth") : WiFi.status() != WL_CONNECTED ? String("No Wi-Fi")
                : awayMode ? String("Away \xC2\xB7 phone") : WiFi.SSID();
     setText(homeStatus, (status + "  \xC2\xB7  " + net).c_str());
-    setText(quickStatus, (String(t) + "  \xC2\xB7  " + status).c_str());
+    setText(quickStatus, (status + "  \xC2\xB7  " + net).c_str());
     setText(homeHint, homeHintText(st).c_str());
     if (batteryPct >= 0) {
       lv_arc_set_value(chargeArc, batteryPct);
