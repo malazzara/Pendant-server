@@ -70,7 +70,8 @@
 // Shared-bus mode: the library takes the bus only while it sends a command, so the pixel
 // stream can go out by DMA on our own device on the same bus (lcd_dma.cpp, ui.ino flushCb).
 Arduino_DataBus *bus = new Arduino_ESP32QSPI(LCD_CS, LCD_SCLK, LCD_SDIO0, LCD_SDIO1, LCD_SDIO2, LCD_SDIO3, true);
-Arduino_CO5300 *panel = new Arduino_CO5300(bus, LCD_RESET, 0, LCD_WIDTH, LCD_HEIGHT, 6, 0, 0, 0);
+#define LCD_COL_OFFSET 6   // the panel's first visible column (also used by lcd_dma)
+Arduino_CO5300 *panel = new Arduino_CO5300(bus, LCD_RESET, 0, LCD_WIDTH, LCD_HEIGHT, LCD_COL_OFFSET, 0, 0, 0);
 TouchDrvCST92xx touch;
 XPowersPMU pmu;
 I2SClass i2s;

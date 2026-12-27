@@ -16,6 +16,25 @@ LV_IMG_DECLARE(orb_teal);
 LV_IMG_DECLARE(orb_coral);
 LV_IMG_DECLARE(orb_amber);
 LV_IMG_DECLARE(orb_blue);
+// The orbs as LVGL draws them: with LV_COLOR_16_SWAP the color bytes must be swapped too, so
+// copies are made in PSRAM at startup (prepOrbs). Everything uses these, never orb_* directly.
+static lv_img_dsc_t orbImg[4];
+enum { ORB_TEAL, ORB_CORAL, ORB_AMBER, ORB_BLUE };
+static const lv_img_dsc_t *const orbSrc[4] = { &orb_teal, &orb_coral, &orb_amber, &orb_blue };
+static void prepOrbs() {
+  for (int i = 0; i < 4; i++) {
+    orbImg[i] = *orbSrc[i];
+#if LV_COLOR_16_SWAP
+    const lv_img_dsc_t *o = orbSrc[i];
+    uint8_t *d = (uint8_t *)heap_caps_malloc(o->data_size, MALLOC_CAP_SPIRAM);
+    if (!d) continue;   // colors would be off, but nothing breaks
+    memcpy(d, o->data, o->data_size);
+    uint32_t px = o->header.w * o->header.h;
+    for (uint32_t k = 0; k < px; k++) { uint8_t t = d[2 * k]; d[2 * k] = d[2 * k + 1]; d[2 * k + 1] = t; }
+    orbImg[i].data = d;
+#endif
+  }
+}
 
 #define ICON_WIFI     "\xEF\x87\xAB"
 #define ICON_MIC      "\xEF\x84\xB0"
@@ -76,9 +95,11 @@ static bool pluggedIn = false;   // USB power present (steady for 3 s)
 
 // ---------------- small helpers ----------------
 // Any direct use of the screen outside LVGL must wait for the last DMA part to finish.
+static bool lcdDma = false;   // pixels go out by DMA (lcd_dma.cpp), which holds the screen's bus
 static void panelBrightness(int v) {
-  lcdDmaWait();
+  if (lcdDma) lcdDmaPause();
   panel->setBrightness(v);
+  if (lcdDma) lcdDmaResume();
 }
 
 // Skip label updates that change nothing (each one re-lays out and redraws the label).
@@ -210,10 +231,10 @@ static void startRipple(lv_obj_t *r, int delayMs) {
 struct OrbLook { const lv_img_dsc_t *img; int d, cy, pulseLo, pulseHi, pulseMs; };
 enum { LOOK_NONE = -1, LOOK_HOME, LOOK_LISTEN, LOOK_THINK, LOOK_SPEAK };
 static const OrbLook LOOKS[] = {
-  { &orb_teal, 108, 307, 0, 0, 0 },          // home: still (breathing cost a redraw every frame)
-  { &orb_coral, 196, LISTEN_CY, 0, 0, 0 },    // listening: follows your voice
-  { &orb_amber, 150, 173, 135, 162, 700 },    // thinking: quick pulse
-  { &orb_blue, 64, 84, 62, 72, 350 },         // speaking: small, lively
+  { &orbImg[ORB_TEAL], 108, 307, 0, 0, 0 },          // home: still (breathing cost a redraw every frame)
+  { &orbImg[ORB_CORAL], 196, LISTEN_CY, 0, 0, 0 },    // listening: follows your voice
+  { &orbImg[ORB_AMBER], 150, 173, 135, 162, 700 },    // thinking: quick pulse
+  { &orbImg[ORB_BLUE], 64, 84, 62, 72, 350 },         // speaking: small, lively
 };
 static lv_obj_t *morphImg[2];
 static int morphFront = 0;
@@ -238,8 +259,16 @@ static void morphPosExec(void *, int32_t v) {   // v: 0..1000
   orbPlace(morphImg[1], morphD, morphCy);
 }
 
+static lv_obj_t *homeOrb;
+static void homeOrbShow(bool on);
 static void morphDone(lv_anim_t *) {
   morphMoving = false;
+  if (homeOrb && morphLook == &LOOKS[LOOK_HOME]) {   // settled at home: hand over to the still picture
+    lv_anim_del(morphImg[0], opaExec); lv_anim_del(morphImg[1], opaExec);
+    lv_obj_set_style_img_opa(morphImg[0], 0, 0); lv_obj_set_style_img_opa(morphImg[1], 0, 0);
+    homeOrbShow(true);
+    return;
+  }
   if (morphLook && morphLook->pulseMs) loopZoom(morphImg[morphFront], orbZoom(morphLook->pulseLo), orbZoom(morphLook->pulseHi), morphLook->pulseMs);
 }
 
@@ -255,11 +284,99 @@ static void fadeTo(lv_obj_t *o, int to, int ms) {
   lv_anim_start(&a);
 }
 
+// The orb at rest on the home screen is a picture made once at startup: the orb resized to its
+// home size and blended onto black, so drawing it is a plain copy (about 1 ms) instead of
+// resizing and blending a 248 px image every frame (about 19 ms, most of a swipe's frame).
+// It sits behind the home screen's text and slides with it. The gliding orb (layer_top) takes
+// over whenever the orb moves or changes color.
+static bool homeOrbOn = false;
+static lv_img_dsc_t homeOrbDsc;
+
+static void makeStillOrb(lv_img_dsc_t *out, const lv_img_dsc_t *src, int d) {
+  int SW = src->header.w, SH = src->header.h;
+  int S = (SW * orbZoom(d) + 255) / 256;
+  const uint16_t *col = (const uint16_t *)src->data;
+  const uint8_t *alpha = src->data + SW * SH * 2;
+  uint16_t *dst = (uint16_t *)heap_caps_malloc(S * S * 2, MALLOC_CAP_SPIRAM);
+  if (!dst) return;
+  float k = (float)SW / S;
+  for (int y = 0; y < S; y++) {
+    float v = (y + 0.5f) * k - 0.5f;
+    int y0 = (int)floorf(v); float fy = v - y0;
+    for (int x = 0; x < S; x++) {
+      float u = (x + 0.5f) * k - 0.5f;
+      int x0 = (int)floorf(u); float fx = u - x0;
+      float r = 0, g = 0, b = 0;
+      for (int j = 0; j < 2; j++) for (int i = 0; i < 2; i++) {
+        int sx = x0 + i, sy = y0 + j;
+        if (sx < 0 || sy < 0 || sx >= SW || sy >= SH) continue;
+        float w = (i ? fx : 1 - fx) * (j ? fy : 1 - fy) * alpha[sy * SW + sx] / 255.0f;
+        uint16_t c = col[sy * SW + sx];
+        r += w * ((c >> 11) & 31); g += w * ((c >> 5) & 63); b += w * (c & 31);
+      }
+      uint16_t c = ((uint16_t)lroundf(r) << 11) | ((uint16_t)lroundf(g) << 5) | (uint16_t)lroundf(b);
+#if LV_COLOR_16_SWAP
+      c = (uint16_t)((c << 8) | (c >> 8));
+#endif
+      dst[y * S + x] = c;
+    }
+  }
+  memset(out, 0, sizeof(*out));
+  out->header.cf = LV_IMG_CF_TRUE_COLOR;
+  out->header.w = S;
+  out->header.h = S;
+  out->data_size = S * S * 2;
+  out->data = (const uint8_t *)dst;
+}
+
+static void initHomeOrb() {
+  makeStillOrb(&homeOrbDsc, &orb_teal, LOOKS[LOOK_HOME].d);   // from the original (unswapped) colors
+  if (!homeOrbDsc.data) return;   // no memory: the gliding orb does it all, as before
+  homeOrb = lv_img_create(scr[S_HOME]);
+  lv_img_set_src(homeOrb, &homeOrbDsc);
+  lv_obj_align(homeOrb, LV_ALIGN_TOP_MID, 0, LOOKS[LOOK_HOME].cy - homeOrbDsc.header.h / 2);
+  lv_obj_clear_flag(homeOrb, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_move_to_index(homeOrb, 0);   // behind the clock and the hints
+  lv_obj_add_flag(homeOrb, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void homeOrbShow(bool on) {
+  if (!homeOrb) return;
+  if (on) lv_obj_clear_flag(homeOrb, LV_OBJ_FLAG_HIDDEN); else lv_obj_add_flag(homeOrb, LV_OBJ_FLAG_HIDDEN);
+  homeOrbOn = on;
+}
+
 static void morphTo(int lookIdx) {
   const OrbLook *look = lookIdx < 0 ? nullptr : &LOOKS[lookIdx];
   lv_anim_del(morphImg[0], zoomExec);
   lv_anim_del(morphImg[1], zoomExec);
   lv_anim_del(&morphPosToken, morphPosExec);
+  if (homeOrb) {
+    if (homeOrbOn) {
+      if (lookIdx == LOOK_HOME) return;
+      if (lookIdx == LOOK_NONE) {   // swiping away: the orb leaves with the home screen
+        morphLook = nullptr; morphShown = false; morphMoving = false;
+        return;
+      }
+      // leaving home for another look: the gliding orb takes over from the still one
+      lv_anim_del(morphImg[0], opaExec); lv_anim_del(morphImg[1], opaExec);
+      lv_img_set_src(morphImg[morphFront], LOOKS[LOOK_HOME].img);
+      morphSrc = LOOKS[LOOK_HOME].img;
+      lv_obj_set_style_img_opa(morphImg[1 - morphFront], 0, 0);
+      lv_obj_set_style_img_opa(morphImg[morphFront], 255, 0);
+      morphD = LOOKS[LOOK_HOME].d; morphCy = LOOKS[LOOK_HOME].cy;
+      orbPlace(morphImg[0], morphD, morphCy); orbPlace(morphImg[1], morphD, morphCy);
+      morphShown = true;
+      homeOrbShow(false);
+    } else if (lookIdx == LOOK_HOME && !morphShown) {   // back home from a screen without the orb
+      lv_anim_del(morphImg[0], opaExec); lv_anim_del(morphImg[1], opaExec);
+      lv_obj_set_style_img_opa(morphImg[0], 0, 0); lv_obj_set_style_img_opa(morphImg[1], 0, 0);
+      morphD = LOOKS[LOOK_HOME].d; morphCy = LOOKS[LOOK_HOME].cy;
+      morphLook = &LOOKS[LOOK_HOME]; morphShown = true; morphMoving = false;
+      homeOrbShow(true);   // arrives with the home screen as it slides in
+      return;
+    }
+  }
   morphLook = look;
   if (!look) {   // a screen without the orb: fade it away
     fadeTo(morphImg[0], 0, 200); fadeTo(morphImg[1], 0, 200);
@@ -297,7 +414,7 @@ static void morphTo(int lookIdx) {
 static void initMorphOrb() {
   for (int i = 0; i < 2; i++) {
     morphImg[i] = lv_img_create(lv_layer_top());
-    lv_img_set_src(morphImg[i], &orb_teal);
+    lv_img_set_src(morphImg[i], &orbImg[ORB_TEAL]);
     lv_img_set_antialias(morphImg[i], false);
     lv_obj_clear_flag(morphImg[i], LV_OBJ_FLAG_CLICKABLE);
     lv_obj_set_style_img_opa(morphImg[i], 0, 0);
@@ -490,23 +607,35 @@ static void wakeScreen() {
 // Pixels go out by DMA while LVGL draws the next part into the other buffer; the SPI
 // interrupt tells LVGL the buffer is free again (flushDone). If the DMA device couldn't be
 // set up, fall back to the library's blocking transfer.
-static bool lcdDma = false;
 static void flushDone(void *d) { lv_disp_flush_ready((lv_disp_drv_t *)d); }
 
 static void flushCb(lv_disp_drv_t *d, const lv_area_t *a, lv_color_t *px) {
   uint32_t w = a->x2 - a->x1 + 1, h = a->y2 - a->y1 + 1;
   if (!lcdDma) {
+#if LV_COLOR_16_SWAP
+    panel->draw16bitBeRGBBitmap(a->x1, a->y1, (uint16_t *)&px->full, w, h);
+#else
     panel->draw16bitRGBBitmap(a->x1, a->y1, (uint16_t *)&px->full, w, h);
+#endif
     lv_disp_flush_ready(d);
     return;
   }
-  lcdDmaWait();
-  panel->startWrite();
-  panel->writeAddrWindow(a->x1, a->y1, w, h);   // window + RAMWR (small, blocking)
-  panel->endWrite();
-  lcdDmaSend((uint16_t *)&px->full, w * h);     // returns at once; flushDone runs when sent
+  lcdDmaDraw(a->x1, a->y1, w, h, (uint16_t *)&px->full);   // returns at once; flushDone runs when sent
 }
 
+
+// TEMP: frame-time meter (prints every 2 s while the screen is changing)
+static uint32_t perfFrames = 0, perfMs = 0, perfMax = 0, perfPx = 0, perfT0 = 0;
+static void monitorCb(lv_disp_drv_t *, uint32_t ms, uint32_t px) {
+  perfFrames++; perfMs += ms; perfPx += px; if (ms > perfMax) perfMax = ms;
+  uint32_t now = millis();
+  if (now - perfT0 >= 2000) {
+    if (perfFrames > 3) Serial.printf("UI: %u frames in %u ms (%.0f fps), avg %u ms, worst %u ms, %u kpx/frame, screen %d\n",
+      (unsigned)perfFrames, (unsigned)(now - perfT0), perfFrames * 1000.0f / (now - perfT0), (unsigned)(perfMs / perfFrames),
+      (unsigned)perfMax, (unsigned)(perfPx / perfFrames / 1000), (int)cur);
+    perfFrames = perfMs = perfMax = perfPx = 0; perfT0 = now;
+  }
+}
 
 static void rounderCb(lv_disp_drv_t *d, lv_area_t *a) {   // the panel wants even-aligned areas
   if (a->x1 % 2) a->x1--;
@@ -883,7 +1012,8 @@ static void buildSetup() {
   mkCentered(s, SETUP_AP_NAME, &font_inter_20, COL_LINK, 250, 300);
   mkCentered(s, "A setup page opens. Pick a network and enter its password.", &font_inter_15, COL_DIM, 282, 290);
   lv_obj_t *b = mkPillButton(s, "Cancel", COL_TILE, 338);
-  lv_obj_add_event_cb(b, [](lv_event_t *) { portalCloseRequest = true; }, LV_EVENT_CLICKED, nullptr);
+  // Leave at once: the Wi-Fi task closes the hotspot when it can (it may still be scanning).
+  lv_obj_add_event_cb(b, [](lv_event_t *) { portalCloseRequest = true; go(S_HOME, LV_SCR_LOAD_ANIM_FADE_ON); }, LV_EVENT_CLICKED, nullptr);
 }
 
 static void openDetail(int idx) {
@@ -1014,7 +1144,7 @@ static void buildCharging() {
 
 static void buildUpdate() {
   lv_obj_t *s = scr[S_UPDATE] = newScreen();
-  lv_obj_t *o = mkOrb(s, &orb_blue, 110, 160);
+  lv_obj_t *o = mkOrb(s, &orbImg[ORB_BLUE], 110, 160);
   loopZoom(o, orbZoom(100), orbZoom(118), 900);
   mkCentered(s, "Updating", &font_inter_24, COL_TEXT, 250, 300);
   updatePctLabel = mkCentered(s, "0%", &font_inter_34, COL_TEXT, 290, 200);
@@ -1023,7 +1153,7 @@ static void buildUpdate() {
 
 static void buildMessage() {
   lv_obj_t *s = scr[S_MESSAGE] = newScreen();
-  mkOrb(s, &orb_coral, 64, 110);
+  mkOrb(s, &orbImg[ORB_CORAL], 64, 110);
   mkCentered(s, "Something went wrong", &font_inter_24, COL_TEXT, 170, 320);
   msgText = mkCentered(s, "", &font_inter_17, COL_SOFT, 212, 300);
   mkCentered(s, "Tap to dismiss", &font_inter_13, COL_DIMMER, 400, 200);
@@ -1031,7 +1161,7 @@ static void buildMessage() {
 
 static void buildAlert() {
   lv_obj_t *s = scr[S_ALERT] = newScreen();
-  alertOrb = mkOrb(s, &orb_amber, 120, 130);
+  alertOrb = mkOrb(s, &orbImg[ORB_AMBER], 120, 130);
   loopZoom(alertOrb, orbZoom(104), orbZoom(128), 600);
   alertTitleLbl = mkCentered(s, "", &font_inter_24, COL_TEXT, 210, 320);
   alertTextLbl = mkCentered(s, "", &font_inter_20, COL_SOFT, 252, 320);
@@ -1073,7 +1203,7 @@ static void enterScreen(Scr s) {
       lv_label_set_text(alertTitleLbl, title.c_str());
       lv_label_set_text(alertTextLbl, alertText.c_str());
       xSemaphoreGive(dataLock);
-      lv_img_set_src(alertOrb, brief || alertKind == 4 ? &orb_teal : job ? &orb_blue : &orb_amber);
+      lv_img_set_src(alertOrb, brief || alertKind == 4 ? &orbImg[ORB_TEAL] : job ? &orbImg[ORB_BLUE] : &orbImg[ORB_AMBER]);
       lv_label_set_text(alertHint, job ? "Tap to hear it  \xC2\xB7  swipe to dismiss" : "Tap to dismiss");
       break;
     }
@@ -1085,11 +1215,12 @@ static void enterScreen(Scr s) {
 static void lvTick(void *) { lv_tick_inc(2); }
 
 void uiInit() {
+  prepOrbs();
   if (!panel->begin(LCD_SPI_HZ)) Serial.println("Display init failed");
   Serial.printf("Screen link at %d MHz\n", LCD_SPI_HZ / 1000000);
   panel->fillScreen(0x0000);
   panel->setBrightness(setBrightness * 255 / 100);
-  lcdDma = lcdDmaBegin(LCD_CS, LCD_SPI_HZ, flushDone, &dispDrv);
+  lcdDma = lcdDmaBegin(LCD_CS, LCD_SPI_HZ, LCD_HEIGHT, LCD_COL_OFFSET, 0, !LV_COLOR_16_SWAP, flushDone, &dispDrv);
   Serial.printf("Screen DMA %s\n", lcdDma ? "on" : "off (blocking transfers)");
 
   lv_init();
@@ -1104,6 +1235,7 @@ void uiInit() {
   dispDrv.ver_res = LCD_HEIGHT;
   dispDrv.flush_cb = flushCb;
   dispDrv.rounder_cb = rounderCb;
+  dispDrv.monitor_cb = monitorCb;
   dispDrv.draw_buf = &drawBuf;
   lv_disp_t *disp = lv_disp_drv_register(&dispDrv);
   lv_theme_t *th = lv_theme_default_init(disp, lv_color_hex(COL_BLUE), lv_color_hex(0xFF6252), true, &font_inter_15);
@@ -1124,9 +1256,11 @@ void uiInit() {
   lv_scr_load(scr[S_HOME]);
   cur = S_HOME;
   initMorphOrb();
+  initHomeOrb();
   orbForScreen(S_HOME);
   lastActivity = millis();
   lv_timer_handler();
+
 }
 
 void uiLoop() {
@@ -1144,7 +1278,9 @@ void uiLoop() {
     pmu.getIrqStatus();
     if (pmu.isPekeyShortPressIrq()) {
       wakeScreen();
-      if (portalActive) portalCloseRequest = true; else portalOpenRequest = true;
+      // the same button closes setup, even while it's still starting (scanning for networks)
+      if (portalActive || state == WIFI_SETUP) { portalCloseRequest = true; if (cur == S_SETUP) go(S_HOME, LV_SCR_LOAD_ANIM_FADE_ON); }
+      else portalOpenRequest = true;
     }
     pmu.clearIrqStatus();
   }
