@@ -10,7 +10,6 @@ LV_FONT_DECLARE(font_inter_40);
 LV_FONT_DECLARE(font_clock_104);
 LV_FONT_DECLARE(font_clock_44);
 LV_FONT_DECLARE(font_icons_26);
-LV_FONT_DECLARE(font_icons_18);
 LV_IMG_DECLARE(orb_teal);
 LV_IMG_DECLARE(orb_coral);
 LV_IMG_DECLARE(orb_amber);
@@ -48,7 +47,6 @@ static void prepOrbs() {
 #define COL_TEXT   0xF2F2F2
 #define COL_SOFT   0xB4B4BA
 #define COL_DIM    0x9A9AA0
-#define COL_LINE   0x222226
 #define COL_TILE   0x1C1C20
 #define COL_BLUE   0x2F6FE0
 #define COL_LINK   0x6FA3FF
@@ -68,11 +66,10 @@ static lv_obj_t *homeTime, *homeDate, *homeHint, *homeCount, *homeHour[2];
 static lv_obj_t *thinkSub;
 static lv_obj_t *speakA, *speakBox;
 static lv_obj_t *quickStatus, *tileBtn[4], *tileIcon[4], *tileLabel[4], *volSlider, *briSlider;
-static lv_obj_t *setWifiVal, *setSleepVal, *setServerVal, *setAboutVal, *setSoftwareVal;
 static lv_obj_t *updatePctLabel;
-static lv_obj_t *wifiList;
-static lv_obj_t *histList, *detailWhen, *detailQ, *detailA, *detailBox;
-static lv_obj_t *notesList;
+static lv_obj_t *detailWhen, *detailQ, *detailA, *detailBox;
+static Scr detailFrom = S_HISTORY;   // the list it was opened from
+static Scr cameFrom = S_HOME;        // the screen before this one
 static lv_obj_t *chargeTime, *chargeArc, *chargePct, *chargeState;
 static lv_obj_t *msgText;
 static lv_obj_t *alertOrb, *alertTitleLbl, *alertTextLbl, *alertHint, *alertRing;
@@ -151,15 +148,6 @@ static lv_obj_t *mkBox(lv_obj_t *p) {   // plain invisible container
   lv_obj_t *o = lv_obj_create(p);
   lv_obj_remove_style_all(o);
   return o;
-}
-
-static void mkPill(lv_obj_t *p, int y) {
-  lv_obj_t *o = mkBox(p);
-  lv_obj_set_size(o, 28, 4);
-  lv_obj_set_style_radius(o, 2, 0);
-  lv_obj_set_style_bg_color(o, lv_color_hex(0x3A3A40), 0);
-  lv_obj_set_style_bg_opa(o, LV_OPA_COVER, 0);
-  lv_obj_align(o, LV_ALIGN_TOP_MID, 0, y);
 }
 
 static int orbZoom(int diameter) { return diameter * 256 / 140; }   // the sphere is 140 px across at 1:1
@@ -479,6 +467,210 @@ static void voiceStep(int kind, float t, float level) {
     ringInvalidate(voiceRing[kind], g * 15, g * 15 + 10, 226 - changedIn[g] - 2, 226 - changedOut[g] + 1);
 }
 
+// ---------------- curved lists ----------------
+// One list for History, Notes, Wi-Fi and Settings. LVGL does the scrolling; the rows are drawn
+// here, so each one can follow the round edge and fade toward the top and bottom for the price
+// of drawing its text. What a row says is worked out once (setRows): each frame only finds how
+// much of it fits.
+#define LIST_Y     82     // the list shows from here ...
+#define LIST_END   412    // ... to here
+#define LIST_MID   241    // the middle row's center
+static CurvedList histList, notesList, wifiList, setList;
+
+static int listMaxScroll(CurvedList *l) { return max(0, (int)l->rows.size() - 1) * l->rowH; }
+
+// The left end of a line of text at height y (from the center), and how much room it has there.
+static void listEdge(float dy, int *x, int *w) {
+  dy = min(170.0f, fabsf(dy));
+  *x = (int)(RING_C - sqrtf(186.0f * 186.0f - dy * dy)) + 4;
+  *w = min(336, 2 * (233 - *x) + 12);
+}
+
+// How many bytes of a line fit in w pixels, leaving room for the dots if it has to be cut.
+static int fitBytes(const char *t, int len, const lv_font_t *f, int w, bool *cutOff) {
+  int dots = lv_font_get_glyph_width(f, 0x2026, 0), x = 0, fit = 0;
+  uint32_t i = 0;
+  *cutOff = false;
+  while (i < (uint32_t)len) {
+    uint32_t c = _lv_txt_encoded_next(t, &i);
+    uint32_t j = i, next = i < (uint32_t)len ? _lv_txt_encoded_next(t, &j) : 0;
+    x += lv_font_get_glyph_width(f, c, next);
+    if (x > w) { *cutOff = true; break; }
+    if (x + dots <= w) fit = i;
+  }
+  if (!*cutOff) return len;
+  while (fit > 0 && t[fit - 1] == ' ') fit--;
+  return fit;
+}
+
+static void listText(lv_draw_ctx_t *dc, const char *t, int len, const lv_font_t *f, uint32_t color, float bright, int x, int y, int w) {
+  int h = lv_font_get_line_height(f);
+  if (y > dc->clip_area->y2 || y + h < dc->clip_area->y1) return;
+  bool cutOff;
+  int n = fitBytes(t, len, f, w, &cutOff);
+  char buf[160];
+  n = min(n, (int)sizeof(buf) - 4);
+  memcpy(buf, t, n);
+  if (cutOff) memcpy(buf + n, "\xE2\x80\xA6", 4); else buf[n] = 0;
+  lv_draw_label_dsc_t d;
+  lv_draw_label_dsc_init(&d);
+  d.font = f;
+  d.color = lv_color_mix(lv_color_hex(color), lv_color_black(), (uint8_t)(255 * bright));   // fading on black is just a darker color
+  d.flag = LV_TEXT_FLAG_EXPAND;   // one line, never wrapped
+  lv_area_t a = { (lv_coord_t)x, (lv_coord_t)y, (lv_coord_t)(x + w + 20), (lv_coord_t)(y + h - 1) };
+  lv_draw_label(dc, &d, &a, buf, NULL);
+}
+
+static void listDraw(lv_event_t *e) {
+  CurvedList *l = (CurvedList *)lv_event_get_user_data(e);
+  lv_draw_ctx_t *dc = lv_event_get_draw_ctx(e);
+  lv_area_t clip;
+  if (!_lv_area_intersect(&clip, dc->clip_area, &l->box->coords)) return;
+  const lv_area_t *was = dc->clip_area;
+  dc->clip_area = &clip;
+  int ox = l->box->coords.x1, oy = l->box->coords.y1 - LIST_Y, scroll = lv_obj_get_scroll_y(l->box);
+  lv_opa_t opa = lv_obj_get_style_opa_recursive(l->box, LV_PART_MAIN);
+  for (int i = max(0, (scroll - 200) / l->rowH); i < (int)l->rows.size(); i++) {
+    const ListRow &r = l->rows[i];
+    int mid = LIST_MID + i * l->rowH - scroll;
+    if (mid - l->rowH / 2 > LIST_END) break;
+    if (mid + l->rowH / 2 < LIST_Y || oy + mid - l->rowH / 2 > clip.y2 || oy + mid + l->rowH / 2 < clip.y1) continue;
+    int x, w;
+    listEdge(mid - 233, &x, &w);
+    float far = min(1.0f, abs(mid - 233) / 150.0f), k = opa / 255.0f;
+    if (i == l->pressed) {
+      lv_draw_rect_dsc_t d;
+      lv_draw_rect_dsc_init(&d);
+      d.bg_color = lv_color_hex(0x18181B);
+      d.radius = 16;
+      lv_area_t a = { (lv_coord_t)(ox + x - 14), (lv_coord_t)(oy + mid - l->rowH / 2 + 2), (lv_coord_t)(ox + x + w + 8), (lv_coord_t)(oy + mid + l->rowH / 2 - 2) };
+      lv_draw_rect(dc, &d, &a);
+    }
+    int y = oy + mid - 15 - r.lines * 14;
+    const char *t = r.title.c_str();
+    int len = r.title.length();
+    if (r.lines == 1) listText(dc, t, len, &font_inter_24, COL_TEXT, (1 - 0.5f * far) * k, ox + x, y, w);
+    else {
+      listText(dc, t, r.split, &font_inter_24, COL_TEXT, (1 - 0.5f * far) * k, ox + x, y, w);
+      listText(dc, t + r.next, len - r.next, &font_inter_24, COL_TEXT, (1 - 0.5f * far) * k, ox + x, y + 28, w);
+    }
+    listText(dc, r.sub.c_str(), r.sub.length(), &font_inter_20, r.color, (1 - 0.4f * far) * k, ox + x, y + r.lines * 28 + 4, w);
+  }
+  if (l->rows.empty() && l->empty) {
+    lv_draw_label_dsc_t d;
+    lv_draw_label_dsc_init(&d);
+    d.font = &font_inter_24;
+    d.color = lv_color_mix(lv_color_hex(COL_DIM), lv_color_black(), opa);
+    d.align = LV_TEXT_ALIGN_CENTER;
+    d.line_space = 6;
+    lv_area_t a = { (lv_coord_t)(ox + 73), (lv_coord_t)(oy + 190), (lv_coord_t)(ox + 393), (lv_coord_t)(oy + 330) };
+    lv_draw_label(dc, &d, &a, l->empty, NULL);
+  }
+  dc->clip_area = was;
+}
+
+// The ticks at the left edge turn as the list scrolls, past a marker that stays put.
+static void listTicksDraw(lv_event_t *e) {
+  CurvedList *l = (CurvedList *)lv_event_get_user_data(e);
+  lv_draw_ctx_t *dc = lv_event_get_draw_ctx(e);
+  lv_obj_t *o = l->ticks;
+  lv_area_t clip;
+  if (!_lv_area_intersect(&clip, dc->clip_area, &o->coords)) return;
+  if (clip.x1 - o->coords.x1 > 160) return;   // nothing on the right side
+  lv_color_t *buf = (lv_color_t *)dc->buf;
+  int bw = lv_area_get_width(dc->buf_area);
+  int opa = lv_obj_get_style_opa_recursive(o, LV_PART_MAIN);
+  float cx = o->coords.x1 + RING_C, cy = o->coords.y1 + RING_C;
+  float turn = fmodf(lv_obj_get_scroll_y(l->box) / 226.0f / DEG, 5);   // the ticks move with the rows' left ends
+  for (float a = 200 - turn; a <= 340; a += 5) {
+    if (a < 200) continue;
+    float y = cy - 226 * cosf(a * DEG), y2 = cy - 216 * cosf(a * DEG);
+    if (max(y, y2) + 3 < clip.y1 || min(y, y2) - 3 > clip.y2) continue;
+    drawTick(buf, bw, dc->buf_area->x1, dc->buf_area->y1, &clip, cx, cy, a, 216, 226, 2, lv_color_hex(COL_TICK), opa);
+  }
+  drawTick(buf, bw, dc->buf_area->x1, dc->buf_area->y1, &clip, cx, cy, 270, 200, 226, 6, lv_color_hex(COL_TEAL), opa);
+}
+
+static void listEvent(lv_event_t *e) {
+  CurvedList *l = (CurvedList *)lv_event_get_user_data(e);
+  lv_event_code_t code = lv_event_get_code(e);
+  if (code == LV_EVENT_SCROLL) {   // LVGL redraws the list itself; the ticks also run above and below it
+    ringInvalidate(l->ticks, 200, 219, 214, 228);
+    ringInvalidate(l->ticks, 311, 340, 214, 228);
+    return;
+  }
+  int row = -1;
+  if (code == LV_EVENT_PRESSED || code == LV_EVENT_CLICKED) {
+    lv_point_t p;
+    lv_indev_get_point(lv_indev_get_act(), &p);
+    int y = p.y - LIST_MID + l->rowH / 2 + lv_obj_get_scroll_y(l->box);
+    row = y >= 0 && y / l->rowH < (int)l->rows.size() && l->rows[y / l->rowH].tap ? y / l->rowH : -1;
+  }
+  if (code == LV_EVENT_CLICKED) {
+    if (row >= 0 && !swipeFired && l->onTap) l->onTap(row);   // the end of a swipe isn't a tap
+    return;
+  }
+  if (row != l->pressed) { l->pressed = row; lv_obj_invalidate(l->box); }   // pressed, let go, or it began to scroll
+}
+
+static void mkCurvedList(CurvedList *l, lv_obj_t *s, int rowH, int lines, int end, void (*onTap)(int)) {
+  l->rowH = rowH; l->lines = lines; l->onTap = onTap; l->pressed = -1; l->empty = nullptr;
+  l->box = mkBox(s);
+  lv_obj_set_size(l->box, LCD_WIDTH, end - LIST_Y);
+  lv_obj_set_pos(l->box, 0, LIST_Y);
+  lv_obj_set_scrollbar_mode(l->box, LV_SCROLLBAR_MODE_OFF);
+  lv_obj_set_scroll_dir(l->box, LV_DIR_VER);
+  l->spacer = mkBox(l->box);
+  lv_obj_set_size(l->spacer, 1, end - LIST_Y);
+  lv_obj_clear_flag(l->spacer, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_add_event_cb(l->box, listDraw, LV_EVENT_DRAW_MAIN, l);
+  l->ticks = mkRing(s, listTicksDraw, l);
+  static const lv_event_code_t codes[] = { LV_EVENT_SCROLL, LV_EVENT_PRESSED, LV_EVENT_CLICKED, LV_EVENT_RELEASED, LV_EVENT_PRESS_LOST, LV_EVENT_SCROLL_BEGIN };
+  for (lv_event_code_t c : codes) lv_obj_add_event_cb(l->box, listEvent, c, l);
+}
+
+static void addRow(std::vector<ListRow> &rows, const String &title, const String &sub, uint32_t color, bool tap) {
+  ListRow r;
+  r.title = title; r.sub = sub; r.color = color; r.tap = tap;
+  r.lines = 1; r.split = r.next = 0;
+  rows.push_back(r);
+}
+
+// New rows. Keeps the place you scrolled to, unless `toTop`: then the first row sits just above the middle.
+static void setRows(CurvedList *l, std::vector<ListRow> &rows, const char *empty, bool toTop) {
+  bool same = rows.size() == l->rows.size() && empty == l->empty;
+  for (size_t i = 0; same && i < rows.size(); i++)
+    same = rows[i].title == l->rows[i].title && rows[i].sub == l->rows[i].sub && rows[i].color == l->rows[i].color;
+  bool wasEmpty = l->rows.empty();
+  if (!same) {
+    for (auto &r : rows) {
+      r.title.replace("\n", " ");
+      if (l->lines < 2) continue;
+      // where the second line starts: always the same place, so words don't jump while it scrolls,
+      // and only at a space, so a price like $3.42 stays whole
+      const char *t = r.title.c_str();
+      int len = r.title.length(), x = 0, space = 0;
+      uint32_t at = 0;
+      while (at < (uint32_t)len && x <= 290) {
+        if (t[at] == ' ') space = at;
+        uint32_t c = _lv_txt_encoded_next(t, &at);
+        x += lv_font_get_glyph_width(&font_inter_24, c, 0);
+      }
+      if (x <= 290 || !space) continue;   // it fits on one line, or it's one long word
+      r.lines = 2; r.split = space; r.next = space + 1;
+    }
+    l->rows.swap(rows);
+    l->empty = empty;
+    l->pressed = -1;
+    lv_obj_update_layout(l->box);   // before the first visit it has no height yet
+    lv_obj_set_height(l->spacer, lv_obj_get_height(l->box) + listMaxScroll(l));
+    lv_obj_invalidate(l->box);
+  }
+  lv_obj_update_layout(l->box);
+  if (toTop || wasEmpty) lv_obj_scroll_to_y(l->box, min(l->rowH, listMaxScroll(l)), LV_ANIM_OFF);
+  else if (lv_obj_get_scroll_y(l->box) > listMaxScroll(l)) lv_obj_scroll_to_y(l->box, listMaxScroll(l), LV_ANIM_OFF);
+}
+
 // ---------------- the morphing orb ----------------
 // One orb, drawn above every screen, that glides, resizes and cross-fades its color as the
 // pendant goes home (teal) -> listening (coral) -> thinking (amber) -> speaking (blue).
@@ -697,22 +889,6 @@ static lv_obj_t *mkScrollList(lv_obj_t *p, int y, int w, int h) {
   return l;
 }
 
-static lv_obj_t *mkRow(lv_obj_t *list) {   // tappable row with a hairline under it
-  lv_obj_t *r = mkBox(list);
-  lv_obj_set_width(r, lv_pct(100));
-  lv_obj_set_height(r, LV_SIZE_CONTENT);
-  lv_obj_set_style_pad_ver(r, 12, 0);
-  lv_obj_set_style_pad_hor(r, 4, 0);
-  lv_obj_set_style_border_side(r, LV_BORDER_SIDE_BOTTOM, 0);
-  lv_obj_set_style_border_width(r, 1, 0);
-  lv_obj_set_style_border_color(r, lv_color_hex(COL_LINE), 0);
-  lv_obj_set_style_bg_color(r, lv_color_hex(0x18181B), LV_STATE_PRESSED);
-  lv_obj_set_style_bg_opa(r, LV_OPA_COVER, LV_STATE_PRESSED);
-  lv_obj_add_flag(r, LV_OBJ_FLAG_CLICKABLE);
-  lv_obj_clear_flag(r, LV_OBJ_FLAG_SCROLLABLE);
-  return r;
-}
-
 static lv_obj_t *mkPillButton(lv_obj_t *p, const char *text, uint32_t bg, int y) {
   lv_obj_t *b = mkBox(p);
   lv_obj_set_size(b, LV_SIZE_CONTENT, 48);
@@ -848,6 +1024,7 @@ static void enterScreen(Scr s);
 
 static void go(Scr s, lv_scr_load_anim_t anim) {
   if (s == cur) return;
+  cameFrom = cur;
   cur = s;
   enterScreen(s);
   orbForScreen(s);
@@ -890,7 +1067,7 @@ static void handleSwipe(int dir) {
     case S_SETTINGS: if (dir == 4) to = S_QUICK; break;
     case S_WIFI:     if (dir == 4) to = S_SETTINGS; break;
     case S_PAIR:     if (dir == 4) to = S_SETTINGS; break;
-    case S_DETAIL:   if (dir == 4) to = S_HISTORY; break;
+    case S_DETAIL:   if (dir == 4) to = detailFrom; break;
     case S_CHARGING: to = S_HOME; break;
     case S_SPEAK:    stopPlayback = true; break;
     case S_MESSAGE:  state = IDLE; to = S_HOME; break;
@@ -968,7 +1145,7 @@ static void touchCb(lv_indev_drv_t *drv, lv_indev_data_t *data) {
     if (!pressing) {
       pressing = true; holdStarted = false; swipeFired = false;
       px0 = lastX; py0 = lastY; pressT0 = millis();
-      histAtTop = (cur != S_HISTORY) || lv_obj_get_scroll_y(histList) <= 0;
+      histAtTop = (cur != S_HISTORY) || lv_obj_get_scroll_y(histList.box) <= min(histList.rowH, listMaxScroll(&histList)) + 2;
     }
     data->point.x = lastX;
     data->point.y = lastY;
@@ -1144,77 +1321,70 @@ static void buildQuick() {
   lv_obj_align(ch, LV_ALIGN_CENTER, 0, 0);
 }
 
+// The title at the top, with an arrow to go back. Returns the title's label.
 static lv_obj_t *mkHeader(lv_obj_t *s, const char *title, lv_event_cb_t backCb) {
-  lv_obj_t *b = mkBox(s);
-  lv_obj_set_size(b, 44, 44);
-  lv_obj_set_style_radius(b, LV_RADIUS_CIRCLE, 0);
-  lv_obj_set_style_bg_color(b, lv_color_hex(COL_TILE), 0);
-  lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
-  lv_obj_set_style_bg_opa(b, LV_OPA_60, LV_STATE_PRESSED);
+  lv_obj_t *b = mkBox(s);   // the arrow and the title are one big button
+  lv_obj_set_size(b, 266, 52);
+  lv_obj_set_style_opa(b, LV_OPA_60, LV_STATE_PRESSED);
   lv_obj_add_flag(b, LV_OBJ_FLAG_CLICKABLE);
-  lv_obj_align(b, LV_ALIGN_TOP_LEFT, 96, 56);
+  lv_obj_clear_flag(b, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_align(b, LV_ALIGN_TOP_MID, 0, 30);
   lv_obj_add_event_cb(b, backCb, LV_EVENT_CLICKED, nullptr);
-  lv_obj_t *ic = mkLabel(b, ICON_BACK, &font_icons_18, COL_TEXT);
-  lv_obj_center(ic);
-  lv_obj_t *t = mkLabel(s, title, &font_inter_24, COL_TEXT);
-  lv_obj_align(t, LV_ALIGN_TOP_LEFT, 150, 64);
+  lv_obj_t *t = mkLabel(b, title, &font_inter_24, COL_TEXT);
+  lv_obj_align(t, LV_ALIGN_TOP_MID, 0, 16);
+  lv_obj_t *ic = mkLabel(b, ICON_BACK, &font_icons_26, COL_DIM);
+  lv_obj_align_to(ic, t, LV_ALIGN_OUT_LEFT_MID, -12, 0);
+  lv_obj_set_user_data(t, ic);
   return t;
 }
 
-static lv_obj_t *addSettingRow(lv_obj_t *list, const char *name, const char *value, lv_event_cb_t cb) {
-  lv_obj_t *r = mkRow(list);
-  lv_obj_t *n = mkLabel(r, name, &font_inter_20, COL_TEXT);
-  lv_obj_align(n, LV_ALIGN_LEFT_MID, 0, 0);
-  lv_obj_t *v = mkLabel(r, value, &font_inter_20, COL_DIM);
-  lv_point_t nw;
-  lv_txt_get_size(&nw, name, &font_inter_20, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
-  lv_obj_set_width(v, 300 - nw.x);
-  lv_obj_set_style_text_align(v, LV_TEXT_ALIGN_RIGHT, 0);
-  limitLines(v, 1, 0);
-  lv_obj_align(v, LV_ALIGN_RIGHT_MID, 0, 0);
-  if (cb) lv_obj_add_event_cb(r, [](lv_event_t *e) { if (!swipeFired) ((lv_event_cb_t)lv_event_get_user_data(e))(e); }, LV_EVENT_CLICKED, (void *)cb);
-  else lv_obj_clear_flag(r, LV_OBJ_FLAG_CLICKABLE);
-  return v;
+static void setHeader(lv_obj_t *t, const char *title) {   // a new title: the arrow moves with it
+  lv_label_set_text(t, title);
+  lv_obj_align_to((lv_obj_t *)lv_obj_get_user_data(t), t, LV_ALIGN_OUT_LEFT_MID, -12, 0);
 }
 
+enum { SET_WIFI, SET_VOICE, SET_TALK, SET_SLEEP, SET_SERVER, SET_SOFTWARE, SET_PAIR, SET_ABOUT };
 static void refreshSettings() {
-  setText(setWifiVal, bleLinked() ? "Off (phone connected)" : WiFi.status() != WL_CONNECTED ? "Not connected"
-                                : awayMode ? "Phone (away)" : WiFi.SSID().c_str());
-  setText(setSleepVal, sleepLabel().c_str());
-  setText(setServerVal, serverOk ? "Connected" : "Not checked");
   static const char *upd[] = { "Check now", "Checking...", "Up to date", "Update now", "Installing...", "Try again" };
-  setText(setSoftwareVal, upd[updateState]);
   String about = String("build ") + FW_BUILD;
-  if (WiFi.status() == WL_CONNECTED) about += " · " + WiFi.localIP().toString();
-  setText(setAboutVal, about.c_str());
+  if (WiFi.status() == WL_CONNECTED) about += " \xC2\xB7 " + WiFi.localIP().toString();
+  std::vector<ListRow> rows;   // in the order of SET_*
+  addRow(rows, "Wi-Fi", bleLinked() ? String("Off (phone connected)") : WiFi.status() != WL_CONNECTED ? String("Not connected")
+                        : awayMode ? String("Phone (away)") : WiFi.SSID(), COL_DIM, true);
+  addRow(rows, "Voice", "Ryan", COL_DIM, false);
+  addRow(rows, "Talk with", "Hold screen", COL_DIM, false);
+  addRow(rows, "Screen off after", sleepLabel(), COL_DIM, true);
+  addRow(rows, "Server", serverOk ? "Connected" : "Not checked", COL_DIM, false);
+  addRow(rows, "Software", upd[updateState], COL_DIM, true);
+  addRow(rows, "Pair phone", "Show code", COL_DIM, true);
+  addRow(rows, "About", about, COL_DIM, false);
+  setRows(&setList, rows, nullptr, false);
 }
 
 static void openPair();
 
-static void buildSettings() {
-  lv_obj_t *s = scr[S_SETTINGS] = newScreen();
-  mkHeader(s, "Settings", [](lv_event_t *) { go(S_QUICK, LV_SCR_LOAD_ANIM_MOVE_RIGHT); });
-  lv_obj_t *list = mkScrollList(s, 112, 320, 288);
-  setWifiVal = addSettingRow(list, "Wi-Fi", "", [](lv_event_t *) { go(S_WIFI, LV_SCR_LOAD_ANIM_MOVE_LEFT); });
-  addSettingRow(list, "Voice", "Ryan", nullptr);
-  addSettingRow(list, "Talk with", "Hold screen", nullptr);
-  setSleepVal = addSettingRow(list, "Screen off after", "", [](lv_event_t *) {
+static void settingTap(int row) {
+  if (row == SET_WIFI) go(S_WIFI, LV_SCR_LOAD_ANIM_MOVE_LEFT);
+  else if (row == SET_PAIR) openPair();
+  else if (row == SET_SLEEP) {
     static const int opts[] = { 15, 30, 60, 300, 0 };
     int idx = 0;
     for (int i = 0; i < 5; i++) if (opts[i] == setSleepSec) idx = i;
     setSleepSec = opts[(idx + 1) % 5];
     saveSetting("sleep", setSleepSec);
     refreshSettings();
-  });
-  setServerVal = addSettingRow(list, "Server", "", nullptr);
-  setSoftwareVal = addSettingRow(list, "Software", "", [](lv_event_t *) {
+  } else if (row == SET_SOFTWARE) {
     if (updateState == 3 || updateState == 5) wantUpdateInstall = true;   // available, or retry
     else if (updateState != 1 && updateState != 4) wantUpdateCheck = true;
     updateState = 1;
     refreshSettings();
-  });
-  addSettingRow(list, "Pair phone", "Show code", [](lv_event_t *) { openPair(); });
-  setAboutVal = addSettingRow(list, "About", "", nullptr);
+  }
+}
+
+static void buildSettings() {
+  lv_obj_t *s = scr[S_SETTINGS] = newScreen();
+  mkHeader(s, "Settings", [](lv_event_t *) { go(S_QUICK, LV_SCR_LOAD_ANIM_MOVE_RIGHT); });
+  mkCurvedList(&setList, s, 82, 1, LIST_END, settingTap);
 }
 
 // ---------------- pair phone (QR code) ----------------
@@ -1272,39 +1442,29 @@ static void buildPair() {
   lv_obj_set_style_bg_color(pairCard, lv_color_white(), 0);
   lv_obj_set_style_bg_opa(pairCard, LV_OPA_COVER, 0);
   lv_obj_clear_flag(pairCard, LV_OBJ_FLAG_SCROLLABLE);
-  lv_obj_align(pairCard, LV_ALIGN_TOP_MID, 0, 112);
-  mkCentered(s, "In the Pendant app, tap Scan pairing code", &font_inter_20, COL_DIM, 368, 250);
+  lv_obj_align(pairCard, LV_ALIGN_TOP_MID, 0, 100);
+  mkCentered(s, "In the Pendant app, tap Scan pairing code", &font_inter_20, COL_DIM, 360, 250);
 }
 
+// The first row adds a network; the saved ones follow.
 static void refreshWifiList() {
-  lv_obj_clean(wifiList);
   std::vector<String> nets = knownNetworks();
   String connected = WiFi.status() == WL_CONNECTED ? WiFi.SSID() : String("");
-  if (nets.empty()) {
-    lv_obj_t *l = mkLabel(wifiList, "No saved networks yet.", &font_inter_20, COL_DIM);
-    lv_obj_set_style_pad_top(l, 12, 0);
-  }
+  std::vector<ListRow> rows;
+  addRow(rows, "Add a network", nets.empty() ? "No saved networks yet" : "Opens Wi-Fi setup", COL_LINK, true);
   for (auto &n : nets) {
-    lv_obj_t *r = mkRow(wifiList);
-    lv_obj_clear_flag(r, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_t *name = mkLabel(r, n.c_str(), &font_inter_20, COL_TEXT);
-    lv_obj_set_width(name, 300);
-    limitLines(name, 1, 0);
-    lv_obj_align(name, LV_ALIGN_TOP_LEFT, 0, 0);
     bool isOn = n == connected;
     bool phone = isPhone(n);
     const char *tag = isOn ? (phone ? "Connected \xC2\xB7 phone" : "Connected") : (phone ? "Phone" : "Saved");
-    lv_obj_t *st = mkLabel(r, tag, &font_inter_20, isOn ? COL_GREEN : phone ? COL_LINK : COL_DIM);
-    lv_obj_align(st, LV_ALIGN_TOP_LEFT, 0, 26);
+    addRow(rows, n, tag, isOn ? COL_GREEN : phone ? COL_LINK : COL_DIM, false);
   }
+  setRows(&wifiList, rows, nullptr, true);
 }
 
 static void buildWifi() {
   lv_obj_t *s = scr[S_WIFI] = newScreen();
   mkHeader(s, "Wi-Fi", [](lv_event_t *) { go(S_SETTINGS, LV_SCR_LOAD_ANIM_MOVE_RIGHT); });
-  wifiList = mkScrollList(s, 112, 320, 196);
-  lv_obj_t *b = mkPillButton(s, "Add a network", COL_BLUE, 322);
-  lv_obj_add_event_cb(b, [](lv_event_t *) { portalOpenRequest = true; }, LV_EVENT_CLICKED, nullptr);
+  mkCurvedList(&wifiList, s, 82, 1, LIST_END, [](int) { portalOpenRequest = true; });
 }
 
 static void buildSetup() {
@@ -1326,57 +1486,53 @@ static void buildSetup() {
   lv_obj_add_event_cb(b, [](lv_event_t *) { portalCloseRequest = true; go(S_HOME, LV_SCR_LOAD_ANIM_FADE_ON); }, LV_EVENT_CLICKED, nullptr);
 }
 
-static void openDetail(int idx) {
-  xSemaphoreTake(dataLock, portMAX_DELAY);
-  if (idx >= 0 && idx < (int)historyItems.size()) {
-    lv_label_set_text(detailWhen, whenText(historyItems[idx].t).c_str());
-    lv_label_set_text(detailQ, historyItems[idx].q.c_str());
-    lv_label_set_text(detailA, historyItems[idx].a.c_str());
-  }
-  xSemaphoreGive(dataLock);
+static void showDetail(Scr from, const String &head, const String &small, const String &big) {
+  setHeader(detailWhen, head.c_str());
+  lv_label_set_text(detailQ, small.c_str());
+  lv_label_set_text(detailA, big.c_str());
   lv_obj_scroll_to_y(detailBox, 0, LV_ANIM_OFF);
+  detailFrom = from;
   go(S_DETAIL, LV_SCR_LOAD_ANIM_MOVE_LEFT);
 }
 
-static void refreshHistory() {
-  lv_obj_clean(histList);
+static void openDetail(int idx) {   // a row in History: its answer
+  xSemaphoreTake(dataLock, portMAX_DELAY);
+  bool ok = idx >= 0 && idx < (int)historyItems.size();
+  HistoryItem h;
+  if (ok) h = historyItems[idx];
+  xSemaphoreGive(dataLock);
+  if (ok) showDetail(S_HISTORY, whenText(h.t), h.q, h.a);
+}
+
+static void openNote(int idx) {   // a row in Notes: all of it (the list shows two lines)
+  xSemaphoreTake(dataLock, portMAX_DELAY);
+  bool ok = idx >= 0 && idx < (int)noteItems.size();
+  NoteItem n;
+  if (ok) n = noteItems[idx];
+  xSemaphoreGive(dataLock);
+  if (ok) showDetail(S_NOTES, "Note", n.meta, n.text);
+}
+
+static void refreshHistory(bool toTop) {
   xSemaphoreTake(dataLock, portMAX_DELAY);
   std::vector<HistoryItem> items = historyItems;
   xSemaphoreGive(dataLock);
-  if (items.empty()) {
-    lv_obj_t *l = mkLabel(histList, historyReady ? "No conversations yet." : "Loading...", &font_inter_20, COL_DIM);
-    lv_obj_set_width(l, lv_pct(100));
-    lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_set_style_pad_top(l, 40, 0);
-    return;
-  }
-  for (size_t i = 0; i < items.size(); i++) {
-    lv_obj_t *r = mkRow(histList);
-    lv_obj_t *q = mkLabel(r, items[i].q.c_str(), &font_inter_20, COL_TEXT);
-    lv_obj_set_width(q, 322);
-    limitLines(q, 1, 0);
-    lv_obj_align(q, LV_ALIGN_TOP_LEFT, 0, 0);
-    lv_obj_t *w = mkLabel(r, whenText(items[i].t).c_str(), &font_inter_20, COL_DIM);
-    lv_obj_align(w, LV_ALIGN_TOP_LEFT, 0, 28);
-    lv_obj_set_height(r, 52 + 24);
-    lv_obj_add_event_cb(r, [](lv_event_t *e) { if (!swipeFired) openDetail((int)(intptr_t)lv_event_get_user_data(e)); }, LV_EVENT_CLICKED, (void *)(intptr_t)i);
-  }
+  std::vector<ListRow> rows;
+  for (auto &h : items) addRow(rows, h.q, whenText(h.t), COL_DIM, true);
+  setRows(&histList, rows, historyReady ? "No conversations yet." : "Loading...", toTop);
 }
 
 static void buildHistory() {
   lv_obj_t *s = scr[S_HISTORY] = newScreen();
-  mkPill(s, 30);
-  mkCentered(s, "History", &font_inter_24, COL_TEXT, 48, 300);
-  histList = mkScrollList(s, 86, 330, 300);
+  mkCentered(s, "History", &font_inter_24, COL_TEXT, 46, 200);
+  mkCurvedList(&histList, s, 82, 1, LIST_END, openDetail);
 }
 
 static void buildDetail() {
   lv_obj_t *s = scr[S_DETAIL] = newScreen();
-  detailWhen = mkHeader(s, "", [](lv_event_t *) { go(S_HISTORY, LV_SCR_LOAD_ANIM_MOVE_RIGHT); });
-  lv_obj_set_style_text_font(detailWhen, &font_inter_20, 0);
-  lv_obj_set_style_text_color(detailWhen, lv_color_hex(COL_DIM), 0);
-  lv_obj_align(detailWhen, LV_ALIGN_TOP_LEFT, 152, 66);
-  detailBox = mkScrollList(s, 112, 320, 288);
+  detailWhen = mkHeader(s, "", [](lv_event_t *) { go(detailFrom, LV_SCR_LOAD_ANIM_MOVE_RIGHT); });
+  detailBox = mkScrollList(s, 88, 320, 308);
+  lv_obj_set_style_pad_bottom(detailBox, 24, 0);
   lv_obj_set_style_pad_row(detailBox, 12, 0);
   detailQ = mkLabel(detailBox, "", &font_inter_20, COL_DIM);
   lv_obj_set_width(detailQ, 316);
@@ -1387,46 +1543,19 @@ static void buildDetail() {
   lv_label_set_long_mode(detailA, LV_LABEL_LONG_WRAP);
 }
 
-static void refreshNotes() {
-  lv_obj_clean(notesList);
+static void refreshNotes(bool toTop) {
   xSemaphoreTake(dataLock, portMAX_DELAY);
   std::vector<NoteItem> items = noteItems;
   xSemaphoreGive(dataLock);
-  if (items.empty()) {
-    lv_obj_t *l = mkLabel(notesList, notesReady ? "Nothing saved yet." : "Loading...", &font_inter_20, COL_DIM);
-    lv_obj_set_width(l, lv_pct(100));
-    lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_set_style_pad_top(l, 40, 0);
-    return;
-  }
-  for (size_t i = 0; i < items.size(); i++) {
-    lv_obj_t *r = mkRow(notesList);
-    lv_obj_clear_flag(r, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_t *dot = mkBox(r);
-    lv_obj_set_size(dot, 10, 10);
-    lv_obj_set_style_radius(dot, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_bg_color(dot, lv_color_hex(i < 2 ? COL_AMBER : COL_NOTE), 0);
-    lv_obj_set_style_bg_opa(dot, LV_OPA_COVER, 0);
-    lv_obj_align(dot, LV_ALIGN_TOP_LEFT, 0, 6);
-    lv_obj_t *col = mkBox(r);
-    lv_obj_set_size(col, 290, LV_SIZE_CONTENT);
-    lv_obj_align(col, LV_ALIGN_TOP_LEFT, 22, 0);
-    lv_obj_set_flex_flow(col, LV_FLEX_FLOW_COLUMN);
-    lv_obj_set_style_pad_row(col, 3, 0);
-    lv_obj_t *t = mkLabel(col, items[i].text.c_str(), &font_inter_20, COL_TEXT);
-    lv_obj_set_width(t, 290);
-    lv_label_set_long_mode(t, LV_LABEL_LONG_WRAP);
-    lv_obj_t *m = mkLabel(col, items[i].meta.c_str(), &font_inter_20, COL_DIM);
-    lv_obj_set_width(m, 290);
-    lv_obj_set_height(r, LV_SIZE_CONTENT);
-  }
+  std::vector<ListRow> rows;
+  for (auto &n : items) addRow(rows, n.text, n.meta, COL_DIM, true);
+  setRows(&notesList, rows, notesReady ? "Nothing saved yet.\nSay \xE2\x80\x9Cremember that\xE2\x80\xA6\xE2\x80\x9D to add one." : "Loading...", toTop);
 }
 
 static void buildNotes() {
   lv_obj_t *s = scr[S_NOTES] = newScreen();
-  mkCentered(s, "Notes", &font_inter_24, COL_TEXT, 50, 300);
-  mkCentered(s, "Say \xE2\x80\x9Cremember that\xE2\x80\xA6\xE2\x80\x9D to add one", &font_inter_20, COL_DIM, 82, 330);
-  notesList = mkScrollList(s, 114, 320, 280);
+  mkCentered(s, "Notes", &font_inter_24, COL_TEXT, 46, 200);
+  mkCurvedList(&notesList, s, 106, 2, LIST_END, openNote);
 }
 
 static void buildCharging() {
@@ -1513,10 +1642,13 @@ static void enterScreen(Scr s) {
       lv_slider_set_value(volSlider, setVolume, LV_ANIM_OFF);
       lv_slider_set_value(briSlider, setBrightness, LV_ANIM_OFF);
       break;
-    case S_SETTINGS: refreshSettings(); break;
+    case S_SETTINGS:
+      refreshSettings();
+      if (cameFrom == S_QUICK) lv_obj_scroll_to_y(setList.box, setList.rowH, LV_ANIM_OFF);   // opens at the top
+      break;
     case S_WIFI: refreshWifiList(); break;
-    case S_HISTORY: historyReady = false; wantHistory = true; refreshHistory(); break;
-    case S_NOTES: notesReady = false; wantNotes = true; refreshNotes(); break;
+    case S_HISTORY: historyReady = false; wantHistory = true; refreshHistory(cameFrom != S_DETAIL); break;
+    case S_NOTES: notesReady = false; wantNotes = true; refreshNotes(cameFrom != S_DETAIL); break;
     case S_SPEAK: {
       xSemaphoreTake(dataLock, portMAX_DELAY);
       lv_label_set_text(speakA, answerText.c_str());
@@ -1677,8 +1809,8 @@ void uiLoop() {
     }
     lastState = st;
   }
-  if (historyFresh) { historyFresh = false; if (cur == S_HISTORY) refreshHistory(); }
-  if (notesFresh) { notesFresh = false; if (cur == S_NOTES) refreshNotes(); }
+  if (historyFresh) { historyFresh = false; if (cur == S_HISTORY) refreshHistory(false); }
+  if (notesFresh) { notesFresh = false; if (cur == S_NOTES) refreshNotes(false); }
 
   // live text: what it heard, and the answer as it is spoken
   static uint32_t seenQ = 0, seenA = 0;
