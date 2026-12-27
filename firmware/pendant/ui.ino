@@ -8,7 +8,7 @@ LV_FONT_DECLARE(font_inter_24);
 LV_FONT_DECLARE(font_inter_28);
 LV_FONT_DECLARE(font_inter_40);
 LV_FONT_DECLARE(font_clock_104);
-LV_FONT_DECLARE(font_clock_64);
+LV_FONT_DECLARE(font_clock_44);
 LV_FONT_DECLARE(font_icons_26);
 LV_FONT_DECLARE(font_icons_18);
 LV_IMG_DECLARE(orb_teal);
@@ -64,8 +64,7 @@ static lv_disp_drv_t dispDrv;
 static lv_indev_drv_t indevDrv;
 
 // widgets that change after they are built
-static lv_obj_t *homeStatus, *homeTime, *homeDate, *homeHint;
-static lv_obj_t *ripple1, *ripple2;
+static lv_obj_t *homeTime, *homeDate, *homeHint, *homeCount, *homeHour[2];
 static lv_obj_t *thinkSub;
 static lv_obj_t *speakA, *speakBox;
 static lv_obj_t *quickStatus, *tileBtn[4], *tileIcon[4], *tileLabel[4], *volSlider, *briSlider;
@@ -76,7 +75,7 @@ static lv_obj_t *histList, *detailWhen, *detailQ, *detailA, *detailBox;
 static lv_obj_t *notesList;
 static lv_obj_t *chargeTime, *chargeArc, *chargePct, *chargeState;
 static lv_obj_t *msgText;
-static lv_obj_t *alertOrb, *alertTitleLbl, *alertTextLbl, *alertHint;
+static lv_obj_t *alertOrb, *alertTitleLbl, *alertTextLbl, *alertHint, *alertRing;
 
 // touch / gesture tracking
 static bool screenOff = false, swallowTouch = false;
@@ -208,35 +207,276 @@ static void loopZoom(lv_obj_t *o, int z1, int z2, int ms) {
 
 static const int LISTEN_CY = 192;
 static const int LISTEN_D = 140, LISTEN_GROW = 34;   // the listening orb: at rest, and how much your voice adds
-static void rippleExec(void *o, int32_t v) {   // v: 0..1000
-  lv_obj_t *r = (lv_obj_t *)o;
-  int size = 174 + 147 * v / 1000;
-  lv_obj_set_size(r, size, size);
-  lv_obj_align(r, LV_ALIGN_TOP_MID, 0, LISTEN_CY - size / 2);
-  lv_obj_set_style_border_opa(r, (lv_opa_t)(150 * (1000 - v) / 1000), 0);
+// ---------------- the ring around the edge ----------------
+// Angles are in degrees, 0 at the top, clockwise. The screen's center is the corner between
+// pixels 232 and 233, so a pixel's middle is at x + 0.5.
+#define RING_C 233.0f
+#define DEG (3.14159265f / 180.0f)
+#define COL_TICK  0x4A4A52
+#define COL_TEAL  0x39D9C8
+#define COL_CORAL 0xFF6252
+
+static inline int clampI(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
+
+// Blends a line with round ends (a dot, when both ends are the same) into a picture `stride`
+// pixels wide whose first pixel is at (bx, by). Only pixels inside `clip` are touched.
+static void drawCapsule(lv_color_t *buf, int stride, int bx, int by, const lv_area_t *clip,
+                        float x0, float y0, float x1, float y1, float w, lv_color_t color, int opa = 255) {
+  float h = w / 2, vx = x1 - x0, vy = y1 - y0, len2 = vx * vx + vy * vy;
+  int ax = max((int)floorf(min(x0, x1) - h - 1), (int)clip->x1), bx2 = min((int)ceilf(max(x0, x1) + h + 1), (int)clip->x2);
+  int ay = max((int)floorf(min(y0, y1) - h - 1), (int)clip->y1), by2 = min((int)ceilf(max(y0, y1) + h + 1), (int)clip->y2);
+  for (int y = ay; y <= by2; y++) {
+    lv_color_t *row = buf + (y - by) * stride - bx;
+    for (int x = ax; x <= bx2; x++) {
+      float px = x + 0.5f - x0, py = y + 0.5f - y0;
+      float k = len2 > 0 ? (px * vx + py * vy) / len2 : 0;
+      k = k < 0 ? 0 : k > 1 ? 1 : k;
+      float dx = px - k * vx, dy = py - k * vy, d2 = dx * dx + dy * dy;
+      if (d2 >= (h + 0.5f) * (h + 0.5f)) continue;
+      float cov = h > 0.5f && d2 <= (h - 0.5f) * (h - 0.5f) ? 1 : h + 0.5f - sqrtf(d2);
+      int o = (int)(cov * opa);
+      row[x] = o >= 255 ? color : lv_color_mix(color, row[x], o < 0 ? 0 : o);
+    }
+  }
 }
 
-static lv_obj_t *mkRipple(lv_obj_t *p, int delayMs) {
-  lv_obj_t *r = mkBox(p);
-  lv_obj_set_style_radius(r, LV_RADIUS_CIRCLE, 0);
-  lv_obj_set_style_border_width(r, 2, 0);
-  lv_obj_set_style_border_color(r, lv_color_hex(0xFF6252), 0);
-  rippleExec(r, 0);
-  return r;
+// The same, as a tick on the ring: from radius r0 to r1 at an angle. Centered on (cx, cy).
+static void drawTick(lv_color_t *buf, int stride, int bx, int by, const lv_area_t *clip, float cx, float cy,
+                     float deg, float r0, float r1, float w, lv_color_t color, int opa = 255) {
+  float s = sinf(deg * DEG), c = -cosf(deg * DEG);
+  drawCapsule(buf, stride, bx, by, clip, cx + r0 * s, cy + r0 * c, cx + r1 * s, cy + r1 * c, w, color, opa);
 }
 
-// The ripples run only while the listening screen is up (they cost a redraw every frame).
-static void startRipple(lv_obj_t *r, int delayMs) {
-  lv_anim_t a;
-  lv_anim_init(&a);
-  lv_anim_set_var(&a, r);
-  lv_anim_set_exec_cb(&a, rippleExec);
-  lv_anim_set_values(&a, 0, 1000);
-  lv_anim_set_time(&a, 1600);
-  lv_anim_set_delay(&a, delayMs);
-  lv_anim_set_repeat_count(&a, LV_ANIM_REPEAT_INFINITE);
-  lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
-  lv_anim_start(&a);
+// ---- home: your next 12 hours ----
+// The resting ring is a picture in PSRAM, drawn once and then only where it changes: all of it
+// when the minute or a reminder changes, a few pixels a second at the end of the timer's line.
+// The rest of the time showing it is a plain copy, and only of the edge (the middle is black).
+static lv_color_t *ringPic = nullptr;   // 466 x 466
+static lv_obj_t *homeRing;
+static uint8_t ringOut[LCD_HEIGHT], ringIn[LCD_HEIGHT];   // each row's ring pixels: this far from the center
+static float ringHour0 = 0;                 // where the next full hour is (0 = the clock isn't set yet)
+static std::vector<int> ringDots;           // reminders, in minutes from now
+static float ringArc = 0;                   // the timer's time left, in degrees (0 = no timer)
+
+static void ringPaint(const lv_area_t *clip) {
+  for (int y = clip->y1; y <= clip->y2; y++) memset(ringPic + y * LCD_WIDTH + clip->x1, 0, (clip->x2 - clip->x1 + 1) * sizeof(lv_color_t));
+  bool set = ringHour0 > 0;
+  for (int i = 0; i < 72; i++) {   // every 5 degrees, longer on the real hours
+    bool hour = set && i % 6 == 0;
+    drawTick(ringPic, LCD_WIDTH, 0, 0, clip, RING_C, RING_C, ringHour0 + i * 5, hour ? 211 : 216, 226, hour ? 2.6f : 2, lv_color_hex(hour ? COL_SOFT : COL_TICK));
+  }
+  if (ringArc > 0) {   // the timer's line, from the top
+    const float R = 200, H = 3;
+    lv_color_t col = lv_color_hex(COL_AMBER);
+    float e = min(ringArc, 360.0f), ex = sinf(e * DEG), ey = -cosf(e * DEG);
+    for (int y = clip->y1; y <= clip->y2; y++) {
+      float dy = y + 0.5f - RING_C, o2 = (R + H + 1) * (R + H + 1) - dy * dy, i2 = (R - H - 1) * (R - H - 1) - dy * dy;
+      if (o2 <= 0) continue;
+      int xo = (int)sqrtf(o2) + 1, xi = i2 > 0 ? (int)sqrtf(i2) - 1 : 0;
+      for (int x = max((int)clip->x1, 233 - xo); x <= min((int)clip->x2, 232 + xo); x++) {
+        if (x >= 233 - xi && x < 233 + xi) { x = 232 + xi; continue; }
+        float dx = x + 0.5f - RING_C, d2 = dx * dx + dy * dy;
+        if (e < 360) {
+          float past = ex * dy - ey * dx;   // > 0: clockwise of the end
+          if (e <= 180 ? (dx < 0 || past > 0) : (dx < 0 && past > 0)) continue;
+        }
+        float cov = H + 0.5f - fabsf(sqrtf(d2) - R);
+        if (cov <= 0) continue;
+        lv_color_t &p = ringPic[y * LCD_WIDTH + x];
+        p = cov >= 1 ? col : lv_color_mix(col, p, (uint8_t)(cov * 255));
+      }
+    }
+    if (e < 360) {   // round ends
+      drawCapsule(ringPic, LCD_WIDTH, 0, 0, clip, RING_C, RING_C - R, RING_C, RING_C - R, 2 * H, col);
+      drawCapsule(ringPic, LCD_WIDTH, 0, 0, clip, RING_C + R * ex, RING_C + R * ey, RING_C + R * ex, RING_C + R * ey, 2 * H, col);
+    }
+  }
+  for (int m : ringDots) {   // reminders: a dot with a black gap around it
+    float x = RING_C + 219 * sinf(m * 0.5f * DEG), y = RING_C - 219 * cosf(m * 0.5f * DEG);
+    drawCapsule(ringPic, LCD_WIDTH, 0, 0, clip, x, y, x, y, 26, lv_color_black());
+    drawCapsule(ringPic, LCD_WIDTH, 0, 0, clip, x, y, x, y, 18, lv_color_hex(COL_LINK));
+  }
+  drawTick(ringPic, LCD_WIDTH, 0, 0, clip, RING_C, RING_C, 0, 196, 226, 6, lv_color_hex(COL_TEXT));   // now
+}
+
+// Redraw the part of a ring object between two radii, for a slice of its angles.
+static void ringInvalidate(lv_obj_t *o, float deg0, float deg1, float r0, float r1) {
+  float x1 = 999, y1 = 999, x2 = -999, y2 = -999;
+  for (int i = 0; i < 6; i++) {
+    float a = (i % 3 == 0 ? deg0 : i % 3 == 1 ? (deg0 + deg1) / 2 : deg1) * DEG, r = i < 3 ? r0 : r1;
+    float x = RING_C + r * sinf(a), y = RING_C - r * cosf(a);
+    x1 = min(x1, x); x2 = max(x2, x); y1 = min(y1, y); y2 = max(y2, y);
+  }
+  lv_area_t a = { (lv_coord_t)(o->coords.x1 + clampI((int)x1 - 4, 0, 465)), (lv_coord_t)(o->coords.y1 + clampI((int)y1 - 4, 0, 465)),
+                  (lv_coord_t)(o->coords.x1 + clampI((int)x2 + 4, 0, 465)), (lv_coord_t)(o->coords.y1 + clampI((int)y2 + 4, 0, 465)) };
+  lv_obj_invalidate_area(o, &a);
+}
+
+static void homeRingDraw(lv_event_t *e) {
+  lv_obj_t *o = lv_event_get_target(e);
+  lv_draw_ctx_t *dc = lv_event_get_draw_ctx(e);
+  lv_area_t a;
+  if (!_lv_area_intersect(&a, dc->clip_area, &o->coords)) return;
+  lv_opa_t opa = lv_obj_get_style_opa_recursive(o, LV_PART_MAIN);   // while the screen fades in
+  int bw = lv_area_get_width(dc->buf_area);
+  for (int y = a.y1; y <= a.y2; y++) {
+    int py = y - o->coords.y1;
+    if (!ringOut[py]) continue;
+    const lv_color_t *src = ringPic + py * LCD_WIDTH - o->coords.x1;
+    lv_color_t *dst = (lv_color_t *)dc->buf + (y - dc->buf_area->y1) * bw - dc->buf_area->x1;
+    int c = o->coords.x1 + 233;
+    for (int side = 0; side < 2; side++) {
+      int xa = side ? c + ringIn[py] : c - ringOut[py], xb = side ? c + ringOut[py] - 1 : c - ringIn[py] - 1;
+      xa = max(xa, (int)a.x1); xb = min(xb, (int)a.x2);
+      if (xa > xb) continue;
+      if (opa >= LV_OPA_MAX) memcpy(dst + xa, src + xa, (xb - xa + 1) * sizeof(lv_color_t));
+      else for (int x = xa; x <= xb; x++) if (src[x].full) dst[x] = lv_color_mix(src[x], dst[x], opa);
+    }
+  }
+}
+
+// A full-screen object that only draws (touches go through it).
+static lv_obj_t *mkRing(lv_obj_t *p, lv_event_cb_t draw, void *arg) {
+  lv_obj_t *o = mkBox(p);
+  lv_obj_set_size(o, LCD_WIDTH, LCD_HEIGHT);
+  lv_obj_clear_flag(o, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_clear_flag(o, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_add_event_cb(o, draw, LV_EVENT_DRAW_MAIN, arg);
+  return o;
+}
+
+static void initHomeRing(lv_obj_t *s) {
+  ringPic = (lv_color_t *)heap_caps_malloc(LCD_WIDTH * LCD_HEIGHT * sizeof(lv_color_t), MALLOC_CAP_SPIRAM);
+  if (!ringPic) return;   // no memory: home works without its ring
+  for (int y = 0; y < LCD_HEIGHT; y++) {
+    float dy = y + 0.5f - RING_C, o2 = 229.0f * 229.0f - dy * dy, i2 = 194.0f * 194.0f - dy * dy;
+    ringOut[y] = o2 > 0 ? min(233, (int)sqrtf(o2) + 1) : 0;
+    ringIn[y] = i2 > 0 ? (int)sqrtf(i2) : 0;
+  }
+  lv_area_t all = { 0, 0, LCD_WIDTH - 1, LCD_HEIGHT - 1 };
+  ringPaint(&all);
+  homeRing = mkRing(s, homeRingDraw, nullptr);
+}
+
+// New times for the ring: hour0 (degrees to the next full hour), reminders and the timer.
+static void updateHomeRing(float hour0, const std::vector<int> &dots, float arc) {
+  if (!ringPic) return;
+  if (hour0 != ringHour0 || dots != ringDots || (arc > 0) != (ringArc > 0) || fabsf(arc - ringArc) > 5) {
+    ringHour0 = hour0; ringDots = dots; ringArc = arc;
+    lv_area_t all = { 0, 0, LCD_WIDTH - 1, LCD_HEIGHT - 1 };
+    ringPaint(&all);
+    for (int i = 0; i < 24; i++) ringInvalidate(homeRing, i * 15, i * 15 + 15, 194, 228);
+  } else if (arc != ringArc) {   // a second passed: only the end of the timer's line moved
+    float lo = min(arc, ringArc), hi = max(arc, ringArc);
+    ringArc = arc;
+    if (lo >= 360) return;
+    hi = min(hi, 360.0f);
+    float xa = RING_C + 200 * sinf(lo * DEG), ya = RING_C - 200 * cosf(lo * DEG), xb = RING_C + 200 * sinf(hi * DEG), yb = RING_C - 200 * cosf(hi * DEG);
+    lv_area_t a = { (lv_coord_t)(min(xa, xb) - 6), (lv_coord_t)(min(ya, yb) - 6), (lv_coord_t)(max(xa, xb) + 6), (lv_coord_t)(max(ya, yb) + 6) };
+    ringPaint(&a);
+    lv_obj_t *o = homeRing;
+    lv_area_move(&a, o->coords.x1, o->coords.y1);
+    lv_obj_invalidate_area(o, &a);
+  }
+}
+
+// ---- talking: 72 lines growing in from the edge ----
+// Where each line's pixels are never changes, only how far in they are lit. So they are worked
+// out once (about 80 KB of PSRAM), and a frame just copies the lit ones. Only the slices of the
+// ring that changed are redrawn.
+#define VOICE_LINES 72
+#define VOICE_MAX   42          // the longest line
+#define VOICE_CAP   20000       // room for pixels (they take about 17,000)
+static uint32_t *voicePx = nullptr;             // x (9 bits), y (9), depth in quarter pixels + 8 (8), strength (6)
+static uint16_t voiceFirst[VOICE_LINES + 1];
+static lv_area_t voiceBox[VOICE_LINES];
+static uint8_t voiceLen[VOICE_LINES];           // how long each line is now, in quarter pixels
+static lv_color_t voiceShade[3][64];            // each color, from black to full
+static lv_obj_t *voiceRing[3];
+enum { VOICE_LISTEN, VOICE_THINK, VOICE_SPEAK };
+
+static void initVoicePixels() {
+  static const uint32_t cols[3] = { COL_CORAL, COL_AMBER, COL_NOTE };
+  for (int k = 0; k < 3; k++) for (int i = 0; i < 64; i++) voiceShade[k][i] = lv_color_mix(lv_color_hex(cols[k]), lv_color_black(), i * 255 / 63);
+  uint32_t *px = (uint32_t *)heap_caps_malloc(VOICE_CAP * sizeof(uint32_t), MALLOC_CAP_SPIRAM);
+  if (!px) return;   // no memory: no ring while talking
+  const float H = 1.7f;   // half a line's width
+  int n = 0;
+  for (int i = 0; i < VOICE_LINES; i++) {
+    float s = sinf(i * 5 * DEG), c = -cosf(i * 5 * DEG);
+    float xa = RING_C + 180 * s, xb = RING_C + 229 * s, ya = RING_C + 180 * c, yb = RING_C + 229 * c;
+    lv_area_t &b = voiceBox[i];
+    b.x1 = clampI((int)min(xa, xb) - 3, 0, 465); b.x2 = clampI((int)max(xa, xb) + 3, 0, 465);
+    b.y1 = clampI((int)min(ya, yb) - 3, 0, 465); b.y2 = clampI((int)max(ya, yb) + 3, 0, 465);
+    voiceFirst[i] = n;
+    for (int y = b.y1; y <= b.y2; y++) for (int x = b.x1; x <= b.x2; x++) {
+      float dx = x + 0.5f - RING_C, dy = y + 0.5f - RING_C;
+      float t = fabsf(dx * c - dy * s);           // sideways from the line's middle
+      if (t >= H + 0.5f) continue;
+      float r = dx * s + dy * c;                  // along it
+      float cov = H + 0.5f - (r > 226 ? sqrtf((r - 226) * (r - 226) + t * t) : t);
+      int a = clampI((int)(cov * 63 + 0.5f), 0, 63);
+      float depth = 226 - r - sqrtf(max(0.0f, H * H - t * t));   // the round inner end reaches further in the middle
+      if (!a || depth > VOICE_MAX + 1 || n >= VOICE_CAP) continue;
+      px[n++] = (uint32_t)x | (uint32_t)y << 9 | (uint32_t)clampI((int)(depth * 4 + 8.5f), 0, 255) << 18 | (uint32_t)a << 26;
+    }
+  }
+  voiceFirst[VOICE_LINES] = n;
+  voicePx = px;
+}
+
+static void voiceDraw(lv_event_t *e) {
+  if (!voicePx) return;
+  lv_obj_t *o = lv_event_get_target(e);
+  const lv_color_t *shade = voiceShade[(int)(intptr_t)lv_event_get_user_data(e)];
+  lv_draw_ctx_t *dc = lv_event_get_draw_ctx(e);
+  lv_area_t a;
+  if (!_lv_area_intersect(&a, dc->clip_area, &o->coords)) return;
+  lv_opa_t opa = lv_obj_get_style_opa_recursive(o, LV_PART_MAIN);
+  bool solid = opa >= LV_OPA_MAX;
+  int ox = o->coords.x1, oy = o->coords.y1, bw = lv_area_get_width(dc->buf_area);
+  lv_color_t *buf = (lv_color_t *)dc->buf + (oy - dc->buf_area->y1) * bw + ox - dc->buf_area->x1;
+  lv_area_move(&a, -ox, -oy);
+  for (int i = 0; i < VOICE_LINES; i++) {
+    if (!_lv_area_is_on(&a, &voiceBox[i])) continue;
+    int lit = voiceLen[i] + 8 + 2;
+    for (uint32_t *p = voicePx + voiceFirst[i], *end = voicePx + voiceFirst[i + 1]; p < end; p++) {
+      uint32_t v = *p;
+      int y = (v >> 9) & 511;
+      if (y < a.y1) continue;
+      if (y > a.y2) break;   // they are in order, top to bottom
+      int x = v & 511;
+      int in = lit - (int)((v >> 18) & 255);
+      if (x < a.x1 || x > a.x2 || in <= 0) continue;
+      int s = v >> 26;
+      if (in < 4) s = s * in / 4;
+      lv_color_t &d = buf[y * bw + x];
+      d = solid ? shade[s] : lv_color_mix(shade[s], d, opa);   // the screen is black under the ring
+    }
+  }
+}
+
+// The next frame of the ring while listening, thinking or speaking.
+static void voiceStep(int kind, float t, float level) {
+  if (!voicePx) return;
+  float changedIn[24], changedOut[24];
+  for (int g = 0; g < 24; g++) { changedIn[g] = 0; changedOut[g] = 99; }
+  for (int i = 0; i < VOICE_LINES; i++) {
+    float r = i * 5 * DEG, n;
+    if (kind == VOICE_LISTEN) {   // follows your voice
+      n = 8 + 34 * min(level, 1.0f) * powf(fabsf(sinf(r * 2.5f + t * 1.3f) * cosf(r * 4 - t * 2.1f)), 0.8f);
+    } else if (kind == VOICE_THINK) {   // a comet, going around at 210 degrees a second
+      float behind = fmodf(t * 210 - i * 5 + 360, 360);
+      n = 8 + 24 * expf(-behind / 46);
+    } else n = 8 + 9 * (0.5f + 0.5f * sinf(r * 6 - t * 5));   // a slow ripple
+    int q = clampI((int)(n * 4 + 0.5f), 0, VOICE_MAX * 4), was = voiceLen[i];
+    if (q == was) continue;
+    voiceLen[i] = q;
+    changedIn[i / 3] = max(changedIn[i / 3], max(q, was) / 4.0f);
+    changedOut[i / 3] = min(changedOut[i / 3], min(q, was) / 4.0f);
+  }
+  for (int g = 0; g < 24; g++) if (changedIn[g] > 0)
+    ringInvalidate(voiceRing[kind], g * 15, g * 15 + 10, 226 - changedIn[g] - 2, 226 - changedOut[g] + 1);
 }
 
 // ---------------- the morphing orb ----------------
@@ -245,15 +485,15 @@ static void startRipple(lv_obj_t *r, int delayMs) {
 struct OrbLook { const lv_img_dsc_t *img; int d, cy, pulseLo, pulseHi, pulseMs; };
 enum { LOOK_NONE = -1, LOOK_HOME, LOOK_LISTEN, LOOK_THINK, LOOK_SPEAK };
 static const OrbLook LOOKS[] = {
-  { &orbImg[ORB_TEAL], 108, 307, 0, 0, 0 },          // home: still (breathing cost a redraw every frame)
+  { &orbImg[ORB_TEAL], 104, 284, 0, 0, 0 },          // home: still (breathing cost a redraw every frame)
   { &orbImg[ORB_CORAL], LISTEN_D, LISTEN_CY, 0, 0, 0 },   // listening: follows your voice
-  { &orbImg[ORB_AMBER], 124, 160, 114, 128, 700 },    // thinking: quick pulse
-  { &orbImg[ORB_BLUE], 54, 82, 50, 58, 350 },         // speaking: small, lively
+  { &orbImg[ORB_AMBER], 124, 160, 0, 0, 0 },          // thinking and speaking: still, the ring moves
+  { &orbImg[ORB_BLUE], 54, 82, 0, 0, 0 },
 };
 static lv_obj_t *morphImg[2];
 static int morphFront = 0;
 static const lv_img_dsc_t *morphSrc = nullptr;
-static int morphD = 108, morphCy = 307;          // where the orb is right now
+static int morphD = 104, morphCy = 284;          // where the orb is right now
 static int fromD, fromCy, toD, toCy;
 static const OrbLook *morphLook = nullptr;
 static bool morphMoving = false, morphShown = false;
@@ -350,7 +590,7 @@ static void initHomeOrb() {
   lv_img_set_src(homeOrb, &homeOrbDsc);
   lv_obj_align(homeOrb, LV_ALIGN_TOP_MID, 0, LOOKS[LOOK_HOME].cy - homeOrbDsc.header.h / 2);
   lv_obj_clear_flag(homeOrb, LV_OBJ_FLAG_CLICKABLE);
-  lv_obj_move_to_index(homeOrb, 0);   // behind the clock and the hints
+  lv_obj_move_to_index(homeOrb, homeRing ? 1 : 0);   // behind the clock and the hints
   lv_obj_add_flag(homeOrb, LV_OBJ_FLAG_HIDDEN);
 }
 
@@ -495,11 +735,11 @@ static void timeText(char *buf, size_t n) {
 }
 
 static void dateText(char *buf, size_t n) {
-  static const char *days[] = { "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday" };
+  static const char *days[] = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
   static const char *mons[] = { "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
   struct tm t;
   if (getLocalTime(&t, 0)) snprintf(buf, n, "%s, %s %d", days[t.tm_wday], mons[t.tm_mon], t.tm_mday);
-  else snprintf(buf, n, " ");
+  else buf[0] = 0;
 }
 
 static String whenText(time_t when) {
@@ -528,26 +768,79 @@ static String sleepLabel() {
 int uiBatteryPct() { return batteryPct; }
 bool uiCharging() { return charging; }
 
-// The line under the orb: the next timer counting down, a job in progress, or the usual hint.
-static String homeHintText(State st) {
-  if (st == NO_WIFI) return "Connecting...";
+// Everything on home that follows the clock: the time, the date line, what's next, and the ring.
+// Runs once a second, and right before home slides in.
+static void refreshHome() {
+  char t[16], d[40];
+  timeText(t, sizeof(t));
+  dateText(d, sizeof(d));
+  setText(homeTime, t);
+  // "Sun, Dec 27  ·  82%" (green while charging), or "No Wi-Fi" in the battery's place.
+  String line = d, right;
+  if (!bleLinked() && WiFi.status() != WL_CONNECTED) right = "No Wi-Fi";
+  else if (batteryPct >= 0) right = charging ? String("#3DDC84 ") + batteryPct + "%#" : String(batteryPct) + "%";
+  if (line.length() && right.length()) line += "  \xC2\xB7  ";
+  line += right;
+  // A wide line ("No Wi-Fi") would meet the hour labels when they pass beside it: make it smaller then.
+  lv_point_t w;
+  lv_txt_get_size(&w, line.c_str(), &font_inter_24, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_RECOLOR);
+  const lv_font_t *f = w.x > 250 ? &font_inter_20 : &font_inter_24;
+  if (lv_obj_get_style_text_font(homeDate, 0) != f) lv_obj_set_style_text_font(homeDate, f, 0);
+  setText(homeDate, line.c_str());
+
+  // What's next: the soonest timer, a job in progress, the next reminder, or the usual hint.
   time_t now = time(nullptr);
-  String out;
+  struct tm lt;
+  bool clockSet = getLocalTime(&lt, 0);
+  time_t minute = clockSet ? now - lt.tm_sec : now;
+  long timerLeft = 0, remindLeft = 0;
+  time_t remindAt = 0;
+  String timerLabel, remindLabel, job;
+  std::vector<int> dots;
   xSemaphoreTake(dataLock, portMAX_DELAY);
   for (auto &a : alarms) {
     long left = (long)(a.at - now);
-    if (a.kind == "timer" && left > 0 && left < 6 * 3600) {
-      char b[16];
-      if (left >= 3600) snprintf(b, sizeof(b), "%ld:%02ld:%02ld", left / 3600, (left / 60) % 60, left % 60);
-      else snprintf(b, sizeof(b), "%ld:%02ld", left / 60, left % 60);
-      out = a.label + "  \xC2\xB7  " + b;
-      break;
+    if (left <= 0) continue;
+    if (a.kind == "timer") {
+      if (left < 6 * 3600 && (!timerLeft || left < timerLeft)) { timerLeft = left; timerLabel = a.label; }
+    } else if (clockSet && a.at - minute < 12 * 3600) {
+      dots.push_back((int)((a.at - minute) / 60));
+      if (!remindLeft || left < remindLeft) { remindLeft = left; remindAt = a.at; remindLabel = a.label; }
     }
   }
-  if (!out.length() && !runningJobs.empty()) out = "Working on " + runningJobs[0] + "\xE2\x80\xA6";
+  if (!runningJobs.empty()) job = runningJobs[0];
   xSemaphoreGive(dataLock);
-  if (out.length()) return out;
-  return setMic ? "Hold to talk" : "Microphone is off";
+
+  String hint, count;
+  if (state == NO_WIFI) hint = "Connecting...";
+  else if (timerLeft) hint = timerLabel.length() ? timerLabel : String("Timer");
+  else if (job.length()) hint = String("Working on ") + job;
+  else if (remindLeft) hint = whenText(remindAt) + "  \xC2\xB7  " + remindLabel;
+  else hint = setMic ? "Hold to talk" : "Microphone is off";
+  if (timerLeft) {   // the countdown stays up while Wi-Fi reconnects: it rings either way
+    char b[16];
+    if (timerLeft >= 3600) snprintf(b, sizeof(b), "%ld:%02ld:%02ld", timerLeft / 3600, (timerLeft / 60) % 60, timerLeft % 60);
+    else snprintf(b, sizeof(b), "%ld:%02ld", timerLeft / 60, timerLeft % 60);
+    count = b;
+  }
+  setText(homeHint, hint.c_str());
+  setText(homeCount, count.c_str());
+
+  // The ring: half a degree a minute, so the next full hour is up to 30 degrees on.
+  float hour0 = clockSet ? (60 - lt.tm_min) * 0.5f : 0;
+  updateHomeRing(hour0, dots, min(360.0f, timerLeft / 10.0f));
+  if (!homeRing) return;
+  int near3 = clockSet ? (int)lroundf((90 - hour0) / 30) : 0;   // the hour mark closest to 3 o'clock; 9 is six hours on
+  for (int i = 0; i < 2; i++) {
+    char h[8] = "";
+    if (clockSet) {
+      int hr = (lt.tm_hour + 1 + near3 + 6 * i) % 24;
+      snprintf(h, sizeof(h), "%d %s", hr % 12 == 0 ? 12 : hr % 12, hr < 12 ? "AM" : "PM");
+      float a = (hour0 + 30 * near3 + 180 * i) * DEG;
+      lv_obj_set_pos(homeHour[i], (int)lroundf(RING_C + 168 * sinf(a)) - 40, (int)lroundf(RING_C - 168 * cosf(a)) - 12);
+    }
+    setText(homeHour[i], h);
+  }
 }
 
 // ---------------- navigation ----------------
@@ -555,9 +848,7 @@ static void enterScreen(Scr s);
 
 static void go(Scr s, lv_scr_load_anim_t anim) {
   if (s == cur) return;
-  if (cur == S_LISTEN) { lv_anim_del(ripple1, rippleExec); lv_anim_del(ripple2, rippleExec); }
   cur = s;
-  if (s == S_LISTEN) { startRipple(ripple1, 0); startRipple(ripple2, 800); }
   enterScreen(s);
   orbForScreen(s);
   lv_scr_load_anim(scr[s], anim, 150, 0, false);   // short: fewer frames to draw, feels snappier
@@ -710,26 +1001,27 @@ static void touchCb(lv_indev_drv_t *drv, lv_indev_data_t *data) {
 // ---------------- screens ----------------
 static void buildHome() {
   lv_obj_t *s = scr[S_HOME] = newScreen();
-  mkPill(s, 34);
-  homeStatus = mkCentered(s, "", &font_inter_20, COL_DIM, 48, 270);
-  limitLines(homeStatus, 1, 0);
-  homeTime = mkCentered(s, "--:--", &font_clock_104, COL_TEXT, 80, 400);
-  homeDate = mkCentered(s, "", &font_inter_20, COL_SOFT, 196, 340);
-  homeHint = mkCentered(s, "Starting...", &font_inter_20, COL_DIM, 376, 290);
+  initHomeRing(s);
+  homeTime = mkCentered(s, "--:--", &font_clock_104, COL_TEXT, 74, 400);
+  homeDate = mkCentered(s, "", &font_inter_24, COL_SOFT, 180, 340);
+  lv_label_set_recolor(homeDate, true);
+  for (int i = 0; i < 2; i++) homeHour[i] = mkCentered(s, "", &font_inter_20, COL_DIM, 0, 80);
+  for (int i = 0; i < 2; i++) lv_obj_set_align(homeHour[i], LV_ALIGN_TOP_LEFT);
+  homeHint = mkCentered(s, "Starting...", &font_inter_20, COL_SOFT, 348, 250);
   limitLines(homeHint, 1, 0);
-  mkPill(s, 432);
+  homeCount = mkCentered(s, "", &font_clock_44, COL_TEXT, 378, 200);
 }
 
 static void buildListen() {
   lv_obj_t *s = scr[S_LISTEN] = newScreen();
-  ripple1 = mkRipple(s, 0);
-  ripple2 = mkRipple(s, 800);
+  voiceRing[VOICE_LISTEN] = mkRing(s, voiceDraw, (void *)VOICE_LISTEN);
   mkCentered(s, "Listening", &font_inter_28, COL_TEXT, 306, 300);
   mkCentered(s, "Let go to send", &font_inter_20, COL_DIM, 348, 300);
 }
 
 static void buildThink() {
   lv_obj_t *s = scr[S_THINK] = newScreen();
+  voiceRing[VOICE_THINK] = mkRing(s, voiceDraw, (void *)VOICE_THINK);
   mkCentered(s, "Thinking", &font_inter_28, COL_TEXT, 252, 300);
   thinkSub = mkCentered(s, "", &font_inter_20, COL_SOFT, 298, 290);
   limitLines(thinkSub, 3, 4);
@@ -737,6 +1029,7 @@ static void buildThink() {
 
 static void buildSpeak() {
   lv_obj_t *s = scr[S_SPEAK] = newScreen();
+  voiceRing[VOICE_SPEAK] = mkRing(s, voiceDraw, (void *)VOICE_SPEAK);
   speakBox = mkBox(s);
   lv_obj_set_size(speakBox, 320, 6 * lv_font_get_line_height(&font_inter_28) + 5 * 5);   // six lines
   lv_obj_align(speakBox, LV_ALIGN_TOP_MID, 0, 134);
@@ -1138,21 +1431,22 @@ static void buildNotes() {
 
 static void buildCharging() {
   lv_obj_t *s = scr[S_CHARGING] = newScreen();
-  chargeTime = mkCentered(s, "--:--", &font_clock_64, COL_TEXT, 100, 300);
-  chargeArc = lv_arc_create(s);
-  lv_obj_set_size(chargeArc, 160, 160);
-  lv_obj_align(chargeArc, LV_ALIGN_TOP_MID, 0, 196);
+  chargeArc = lv_arc_create(s);   // the battery, around the edge
+  lv_obj_set_size(chargeArc, 452, 452);
+  lv_obj_center(chargeArc);
   lv_arc_set_rotation(chargeArc, 270);
   lv_arc_set_bg_angles(chargeArc, 0, 360);
   lv_arc_set_range(chargeArc, 0, 100);
   lv_obj_remove_style(chargeArc, NULL, LV_PART_KNOB);
   lv_obj_clear_flag(chargeArc, LV_OBJ_FLAG_CLICKABLE);
-  lv_obj_set_style_arc_width(chargeArc, 10, LV_PART_MAIN);
+  lv_obj_set_style_pad_all(chargeArc, 0, LV_PART_MAIN);
+  lv_obj_set_style_arc_width(chargeArc, 12, LV_PART_MAIN);
   lv_obj_set_style_arc_color(chargeArc, lv_color_hex(COL_TILE), LV_PART_MAIN);
-  lv_obj_set_style_arc_width(chargeArc, 10, LV_PART_INDICATOR);
+  lv_obj_set_style_arc_width(chargeArc, 12, LV_PART_INDICATOR);
   lv_obj_set_style_arc_color(chargeArc, lv_color_hex(COL_GREEN), LV_PART_INDICATOR);
-  chargePct = mkCentered(s, "", &font_inter_40, COL_TEXT, 238, 140);
-  chargeState = mkCentered(s, "Charging", &font_inter_20, COL_GREEN, 288, 140);
+  chargeTime = mkCentered(s, "--:--", &font_clock_104, COL_TEXT, 152, 400);
+  chargePct = mkCentered(s, "", &font_inter_40, COL_TEXT, 262, 200);
+  chargeState = mkCentered(s, "Charging", &font_inter_20, COL_GREEN, 316, 200);
 }
 
 static void buildUpdate() {
@@ -1175,11 +1469,23 @@ static void buildMessage() {
 static void buildAlert() {
   lv_obj_t *s = scr[S_ALERT] = newScreen();
   alertOrb = mkOrb(s, &orbImg[ORB_AMBER], 84, 104);
-  loopZoom(alertOrb, orbZoom(78), orbZoom(90), 600);
+  alertRing = mkBox(s);   // the whole edge flashes (alertFlash)
+  lv_obj_set_size(alertRing, 452, 452);
+  lv_obj_center(alertRing);
+  lv_obj_clear_flag(alertRing, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_set_style_radius(alertRing, LV_RADIUS_CIRCLE, 0);
+  lv_obj_set_style_border_width(alertRing, 12, 0);
   alertTitleLbl = mkCentered(s, "", &font_inter_40, COL_TEXT, 166, 380);
   alertTextLbl = mkCentered(s, "", &font_inter_28, COL_SOFT, 230, 320);
   limitLines(alertTextLbl, 3, 4);
   alertHint = mkCentered(s, "", &font_inter_20, COL_DIM, 368, 250);
+}
+
+// The alert's ring, bright or down to 35%. It has the orb's color: amber for a timer or a
+// reminder, blue for a finished job, teal for a briefing or "find my pendant".
+static void alertFlash(bool bright) {
+  uint32_t c = alertKind == 2 ? COL_NOTE : alertKind >= 3 ? COL_TEAL : COL_AMBER;
+  lv_obj_set_style_border_color(alertRing, lv_color_mix(lv_color_hex(c), lv_color_black(), bright ? 255 : 89), 0);
 }
 
 // "Time's up" is big. A longer title (a finished job's name) goes on two lines of 28 instead.
@@ -1201,6 +1507,7 @@ static void setMessage(const char *t) {
 
 static void enterScreen(Scr s) {
   switch (s) {
+    case S_HOME: refreshHome(); break;
     case S_QUICK:
       refreshTiles();
       lv_slider_set_value(volSlider, setVolume, LV_ANIM_OFF);
@@ -1229,6 +1536,7 @@ static void enterScreen(Scr s) {
       xSemaphoreTake(dataLock, portMAX_DELAY);
       String title = alertKind == 2 ? String("Done: ") + alertTitle : alertTitle;
       setAlertTitle(title.c_str());
+      alertFlash(true);
       lv_label_set_text(alertTextLbl, alertText.c_str());
       xSemaphoreGive(dataLock);
       lv_img_set_src(alertOrb, brief || alertKind == 4 ? &orbImg[ORB_TEAL] : job ? &orbImg[ORB_BLUE] : &orbImg[ORB_AMBER]);
@@ -1280,6 +1588,7 @@ void uiInit() {
   esp_timer_create(&tickArgs, &tickTimer);
   esp_timer_start_periodic(tickTimer, 2000);
 
+  initVoicePixels();
   buildHome(); buildListen(); buildThink(); buildSpeak(); buildQuick(); buildSettings();
   buildWifi(); buildSetup(); buildHistory(); buildDetail(); buildNotes(); buildCharging(); buildMessage(); buildUpdate(); buildAlert(); buildPair();
   lv_scr_load(scr[S_HOME]);
@@ -1397,6 +1706,19 @@ void uiLoop() {
     if (!morphMoving) orbSetZoom(morphImg[morphFront], orbZoom(LISTEN_D + (int)(levelSmooth * LISTEN_GROW)));
   }
 
+  // the ring moves with your voice, circles while thinking and ripples while speaking
+  static uint32_t voiceAt = 0, voiceT0 = 0;
+  static int voiceWas = -1;
+  int voice = cur == S_LISTEN ? VOICE_LISTEN : cur == S_THINK ? VOICE_THINK : cur == S_SPEAK ? VOICE_SPEAK : -1;
+  if (voice != voiceWas) { voiceWas = voice; voiceT0 = now; voiceAt = 0; }
+  if (voice >= 0 && !screenOff && now - voiceAt >= (voice == VOICE_SPEAK ? 33 : 20)) {
+    voiceAt = now;
+    voiceStep(voice, (now - voiceT0) / 1000.0f, levelSmooth);
+  }
+  // an alert's ring flashes until you dismiss it
+  static bool flashOn = true;
+  if (cur == S_ALERT && !screenOff && flashOn != (now / 600 % 2 == 0)) { flashOn = !flashOn; alertFlash(flashOn); }
+
   // pairing code: back to Settings after a minute; free it once its screen is gone
   if (cur == S_PAIR && millis() - pairOpenedAt > PAIR_SHOW_MS) go(S_SETTINGS, LV_SCR_LOAD_ANIM_MOVE_RIGHT);
   if (cur == S_PAIR) pairLeftAt = 0;
@@ -1408,11 +1730,8 @@ void uiLoop() {
   // once a second: clock, battery, status text
   if (now - lastTick > 1000) {
     lastTick = now;
-    char t[16], d[40];
+    char t[16];
     timeText(t, sizeof(t));
-    dateText(d, sizeof(d));
-    setText(homeTime, t);
-    setText(homeDate, d);
     setText(chargeTime, t);
     if (pmuOk) {
       batteryPct = pmu.getBatteryPercent();
@@ -1426,9 +1745,8 @@ void uiLoop() {
     setText(chargeState, charging ? "Charging" : "Charged");
     String net = bleLinked() ? String("Phone \xC2\xB7 Bluetooth") : WiFi.status() != WL_CONNECTED ? String("No Wi-Fi")
                : awayMode ? String("Away \xC2\xB7 phone") : WiFi.SSID();
-    setText(homeStatus, (status + "  \xC2\xB7  " + net).c_str());
     setText(quickStatus, (status + "  \xC2\xB7  " + net).c_str());
-    setText(homeHint, homeHintText(st).c_str());
+    refreshHome();
     if (batteryPct >= 0) {
       lv_arc_set_value(chargeArc, batteryPct);
       setText(chargePct, (String(batteryPct) + "%").c_str());
