@@ -113,7 +113,7 @@ final class VoiceAudio {
     /// Lets other audio (music, podcasts) come back when we're done.
     func shutDown() {
         stopPlayback()
-        engine.inputNode.removeTap(onBus: 0)
+        if !fakeMic { engine.inputNode.removeTap(onBus: 0) }
         engine.stop()
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
@@ -139,6 +139,8 @@ final class VoiceAudio {
         let session = AVAudioSession.sharedInstance()
         try session.setCategory(.playAndRecord, mode: .spokenAudio,
                                 options: [.defaultToSpeaker, .allowBluetoothA2DP, .duckOthers])
+        // iOS mutes haptics while the mic is on; the orb's ticks should still be felt.
+        try? session.setAllowHapticsAndSystemSoundsDuringRecording(true)
         try session.setActive(true)
     }
 }

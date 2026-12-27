@@ -1,3 +1,4 @@
+import Accessibility
 import Foundation
 
 struct ChatMessage: Identifiable, Hashable, Sendable {
@@ -7,14 +8,36 @@ struct ChatMessage: Identifiable, Hashable, Sendable {
     var text: String
 }
 
+/// The exchange on Today right now: what you asked, and what came back.
+struct TalkTurn: Identifiable, Equatable, Sendable {
+    let id = UUID()
+    var question = ""
+    var answer = ""
+    /// Something to say instead of an answer: a hand-off started, or what went wrong.
+    var notice = ""
+}
+
+/// Talking and typing to the assistant. One for the whole app, so Today, the small orb and the
+/// chat history all show the same conversation.
 @MainActor
 @Observable
 final class AskModel {
     var draft = ""
     private(set) var messages: [ChatMessage] = []
     private(set) var isWaiting = false
+    private(set) var turn: TalkTurn?
+    private var sendTask: Task<Void, Never>?
 
-    var canSend: Bool { !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !isWaiting }
+    var canSend: Bool { !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && stage != .thinking }
+
+    var stage: TalkStage {
+        switch voice {
+        case .listening: .listening
+        case .thinking: .thinking
+        case .speaking: .speaking
+        case .off: isWaiting ? .thinking : (turn == nil ? .off : .done)
+        }
+    }
 
     /// 2–4 words from the text, for the hand-off title.
     var suggestedTitle: String {
@@ -24,48 +47,80 @@ final class AskModel {
 
     init(messages: [ChatMessage] = []) { self.messages = messages }
 
-    func send(app: AppModel) async {
-        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
-        draft = ""
-        messages.append(ChatMessage(role: .me, text: text))
-        isWaiting = true
-        defer { isWaiting = false }
-        do {
-            let answer = try await app.api.chat(text)
-            messages.append(ChatMessage(role: .assistant, text: answer))
-        } catch {
-            if let msg = app.message(for: error) { messages.append(ChatMessage(role: .system, text: msg)) }
+    // MARK: typing
+
+    func send(app: AppModel) {
+        guard let text = takeDraft() else { return }
+        sendTask = Task {
+            do {
+                let answer = try await app.api.chat(text)
+                guard !Task.isCancelled else { return }
+                messages.append(ChatMessage(role: .assistant, text: answer))
+                turn?.answer = answer
+                Haptics.answer()
+                AccessibilityNotification.Announcement(answer).post()
+            } catch {
+                guard !Task.isCancelled else { return }
+                if let msg = app.message(for: error) { note(msg) }
+            }
+            isWaiting = false
+            sendTask = nil
         }
     }
 
     func handOff(title: String, app: AppModel) async {
-        let task = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !task.isEmpty else { return }
+        guard let task = takeDraft() else { return }
         let name = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        draft = ""
-        messages.append(ChatMessage(role: .me, text: task))
-        isWaiting = true
-        defer { isWaiting = false }
         do {
-            let reply = try await app.api.handoff(task: task, title: name.isEmpty ? "Your task" : name)
-            messages.append(ChatMessage(role: .system, text: reply))
+            note(try await app.api.handoff(task: task, title: name.isEmpty ? "Your task" : name))
+            Haptics.answer()
+            app.refreshToken += 1   // Today shows it under Working
         } catch {
-            if let msg = app.message(for: error) { messages.append(ChatMessage(role: .system, text: msg)) }
+            if let msg = app.message(for: error) { note(msg) }
         }
+        isWaiting = false
     }
 
-    func clear() { messages.removeAll() }
+    private func takeDraft() -> String? {
+        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, !isWaiting else { return nil }
+        interrupt()
+        draft = ""
+        messages.append(ChatMessage(role: .me, text: text))
+        turn = TalkTurn(question: text)
+        isWaiting = true
+        return text
+    }
+
+    func clear() {
+        messages.removeAll()
+        if stage == .done { turn = nil }
+    }
+
+    /// Done with this answer: back to the day.
+    func closeTurn() {
+        stop()
+        turn = nil
+    }
+
+    /// A line from the app itself, in the history and on Today.
+    private func note(_ text: String) {
+        messages.append(ChatMessage(role: .system, text: text))
+        if turn == nil { turn = TalkTurn() }
+        turn?.notice = text
+    }
 
     // MARK: voice (hold to talk, like the pendant)
 
     enum VoicePhase: Sendable { case off, listening, thinking, speaking }
 
-    private(set) var voice: VoicePhase = .off
+    private(set) var voice: VoicePhase = .off {
+        didSet { if voice != oldValue { scheduleAudioRelease() } }
+    }
     private var audio: VoiceAudio?
+    private var releaseTask: Task<Void, Never>?
     private var talkTask: Task<Void, Never>?
     private var listenStarted = Date.distantPast
-    private var holding = false   // the finger is still on the mic
     private var upload: AsyncStream<Data>.Continuation?
 
     /// Mic loudness while listening, 0...1.
@@ -77,19 +132,18 @@ final class AskModel {
     private var releasedEarly = false   // the finger came up while it was still starting
     private var autoStop: Task<Void, Never>?
 
-    /// Hold the mic: listens until you let go. A quick tap (or `handsFree`, e.g. from the
+    /// Hold the orb: listens until you let go. A quick tap (or `handsFree`, e.g. from the
     /// Action Button) listens until you stop talking.
     func startListening(app: AppModel, handsFree: Bool = false) async {
-        guard voice == .off || voice == .speaking, !starting else { return }
+        guard voice == .off || voice == .speaking, !starting, !isWaiting else { return }
         interrupt()
         starting = true
         releasedEarly = false
-        holding = !handsFree
         defer { starting = false }
         let allowed = fakeMicAllowed(app) ? true : await VoiceAudio.microphoneAllowed()
         guard allowed else {
-            holding = false
-            messages.append(ChatMessage(role: .system, text: "Pendant needs the microphone to hear you. Turn it on in Settings > Pendant."))
+            turn = nil
+            note("Pendant needs the microphone to hear you. Turn it on in Settings > Pendant.")
             return
         }
         #if targetEnvironment(simulator)
@@ -104,6 +158,7 @@ final class AskModel {
             try audio.startRecording { upload.yield($0) }
             self.upload = upload
             listenStarted = .now
+            turn = TalkTurn()
             voice = .listening
             Haptics.tap()
             // Start sending now: the server hears it while you talk, so the answer is quicker.
@@ -111,13 +166,13 @@ final class AskModel {
             if handsFree || releasedEarly { listenHandsFree(app: app) }
         } catch {
             upload.finish()
-            messages.append(ChatMessage(role: .system, text: (error as? LocalizedError)?.errorDescription ?? "The microphone isn't available."))
+            turn = nil
+            note((error as? LocalizedError)?.errorDescription ?? "The microphone isn't available.")
         }
     }
 
-    /// The finger came off the mic.
+    /// The finger came off the orb.
     func stopListening(app: AppModel) {
-        holding = false
         if starting { releasedEarly = true; return }   // a quick tap: listen hands-free
         guard voice == .listening else { return }
         if !handsFree && Date.now.timeIntervalSince(listenStarted) < 0.35 {
@@ -136,7 +191,7 @@ final class AskModel {
         let bytes = audio.stopRecording()
         guard bytes > 16_000 / 2 else {   // under a quarter second of sound
             interrupt()
-            messages.append(ChatMessage(role: .system, text: "Tap the mic and talk, or hold it while you talk."))
+            note("Hold the orb while you talk, or tap it and talk.")
             return
         }
         upload?.finish()   // ends the upload; the server answers
@@ -162,7 +217,7 @@ final class AskModel {
                 if heard, let q = quietSince, now.timeIntervalSince(q) > 1.2 { self.sendVoice(app: app); return }
                 if !heard, now.timeIntervalSince(began) > 8 {
                     self.interrupt()
-                    self.messages.append(ChatMessage(role: .system, text: "I didn't hear anything. Tap the mic and talk, or hold it."))
+                    self.note("I didn't hear anything. Hold the orb while you talk, or tap it and talk.")
                     return
                 }
                 if now.timeIntervalSince(began) > 30 { self.sendVoice(app: app); return }   // like the pendant's limit
@@ -178,8 +233,19 @@ final class AskModel {
         #endif
     }
 
-    /// Stops listening or speaking right away (the server stops too).
-    func interrupt() {
+    /// Stops listening, thinking or speaking, and keeps whatever has been answered so far.
+    func stop() {
+        if let sendTask {
+            sendTask.cancel()
+            self.sendTask = nil
+            isWaiting = false
+        }
+        interrupt()
+        if !isWaiting, let turn, turn.answer.isEmpty, turn.notice.isEmpty { self.turn = nil }
+    }
+
+    /// Stops the voice side right away (the server stops too).
+    private func interrupt() {
         talkTask?.cancel()
         talkTask = nil
         autoStop?.cancel()
@@ -192,42 +258,60 @@ final class AskModel {
         voice = .off
     }
 
-    /// Lets go of the mic and speaker, e.g. when leaving the tab.
+    /// Lets go of the mic and speaker, e.g. when the app goes to the background.
     func endVoice() {
-        interrupt()
+        if voice != .off { stop() }
+        releaseTask?.cancel()
         audio?.shutDown()
+    }
+
+    /// The audio stays warm for a moment, so a follow-up starts instantly, then other apps get
+    /// it back (and the orange microphone dot goes away).
+    private func scheduleAudioRelease() {
+        releaseTask?.cancel()
+        guard voice == .off, audio != nil else { return }
+        releaseTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(8))
+            guard !Task.isCancelled, let self, self.voice == .off, !self.starting else { return }
+            self.audio?.shutDown()
+        }
     }
 
     private func talk(audio stream: AsyncStream<Data>, app: AppModel) async {
         var answerIndex: Int?
         do {
             for try await frame in try await app.api.talk(audio: stream) {
+                guard !Task.isCancelled else { return }
                 switch frame {
                 case .transcript(let text):
                     let heard = text.trimmingCharacters(in: .whitespacesAndNewlines)
                     messages.append(ChatMessage(role: .me, text: heard.isEmpty ? "…" : heard))
+                    turn?.question = heard
                 case .sentence(let text):
                     if let i = answerIndex, messages.indices.contains(i) {
                         messages[i].text += " " + text
+                        turn?.answer += " " + text
                     } else {
                         messages.append(ChatMessage(role: .assistant, text: text))
                         answerIndex = messages.count - 1
+                        turn?.answer = text
+                        Haptics.answer()
                     }
                 case .audio(let pcm):
                     audio?.play(pcm: pcm)
                     if voice == .thinking { voice = .speaking }
                 case .error(let text):
-                    messages.append(ChatMessage(role: .system, text: text))
+                    note(text)
                 case .done:
                     break
                 }
             }
-        } catch is CancellationError {
-            return
         } catch {
-            if let msg = app.message(for: error) { messages.append(ChatMessage(role: .system, text: msg)) }
+            guard !Task.isCancelled, !(error is CancellationError) else { return }
+            if let msg = app.message(for: error) { note(msg) }
         }
         guard !Task.isCancelled else { return }
+        if let turn, turn.answer.isEmpty, turn.notice.isEmpty { note("No answer came back. Try again.") }
         if let audio, audio.isPlaying {
             voice = .speaking
             audio.whenIdle { [weak self] in self?.finishedSpeaking() }
@@ -236,7 +320,6 @@ final class AskModel {
                 audio?.stopRecording()
                 upload?.finish()
                 upload = nil
-                holding = false
             }
             voice = .off
         }

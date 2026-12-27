@@ -11,6 +11,12 @@ extension Color {
     static let pLink = Color(hex: 0x6FA3FF)
     static let pGreen = Color(hex: 0x3DDC84)
     static let pAmber = Color(hex: 0xFFBB3D)
+    /// The second and third timer arcs, so they read apart from the first.
+    static let pAmberDeep = Color(hex: 0xC98A22)
+    static let pTeal = Color(hex: 0x39D9C8)
+    /// Ring ticks, and the empty part of a ring.
+    static let pTick = Color(hex: 0x4A4A52)
+    static let pTrack = Color(hex: 0x2A2A30)
 
     init(hex: UInt32, opacity: Double = 1) {
         self.init(.sRGB,

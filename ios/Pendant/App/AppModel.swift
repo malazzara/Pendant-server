@@ -1,10 +1,6 @@
 import SwiftUI
 import UserNotifications
 
-enum AppTab: Hashable {
-    case home, ask, timers, memory, settings
-}
-
 /// App-wide state: pairing, the API to use, the selected tab, and push registration.
 @MainActor
 @Observable
@@ -13,12 +9,13 @@ final class AppModel {
     private(set) var api: any PendantAPI
     private(set) var isDemo: Bool
 
-    var selectedTab: AppTab = .home
-    /// Set by "Talk to Pendant": Ask starts listening hands-free as soon as it's showing.
+    var selectedTab: AppTab = .today
+    var sheet: AppSheet?
+    /// Set by "Talk to Pendant": the orb starts listening hands-free as soon as it's showing.
     var talkRequested = false
-    /// Inbox item to scroll to on Home (set when a push notification is tapped).
+    /// Inbox item to open on Today (set when a push notification is tapped).
     var focusInboxID: String?
-    /// Bumped when something else changed server data that Home shows (e.g. a push arrived).
+    /// Bumped when something else changed server data that Today shows (e.g. a push arrived).
     var refreshToken = 0
 
     private(set) var pushRegistered = false
@@ -53,7 +50,13 @@ final class AppModel {
         let args = ProcessInfo.processInfo.arguments
         let model = AppModel(demo: args.contains("-demo"))
         if let i = args.firstIndex(of: "-tab"), i + 1 < args.count {
-            model.selectedTab = ["ask": .ask, "timers": .timers, "memory": .memory, "settings": .settings][args[i + 1]] ?? .home
+            switch args[i + 1] {
+            case "ask": model.sheet = .chat
+            case "settings": model.sheet = .settings
+            case "timers": model.selectedTab = .timers
+            case "memory": model.selectedTab = .memory
+            default: break
+            }
         }
         return model
         #else
@@ -67,7 +70,7 @@ final class AppModel {
         Keychain.save(new)
         pairing = new
         api = LiveAPI(pairing: new)
-        selectedTab = .home
+        selectedTab = .today
         PendantLink.shared.start(pairing: new)
         Task { await enablePush() }
     }
@@ -75,6 +78,7 @@ final class AppModel {
     func forget() {
         PendantLink.shared.forget()
         Keychain.delete()
+        sheet = nil
         pairing = nil
         isDemo = false
         pushRegistered = false
@@ -123,7 +127,8 @@ final class AppModel {
     }
 
     func openInbox(_ id: String?) {
-        selectedTab = .home
+        sheet = nil
+        selectedTab = .today
         focusInboxID = id
         refreshToken += 1
     }

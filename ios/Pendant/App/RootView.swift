@@ -1,7 +1,7 @@
 import SwiftUI
 import UserNotifications
 
-/// Pairing on first launch, the tabs after that.
+/// Pairing on first launch, the app after that.
 struct RootView: View {
     @Environment(AppModel.self) private var app
     @Environment(\.scenePhase) private var scenePhase
@@ -9,7 +9,7 @@ struct RootView: View {
     var body: some View {
         Group {
             if app.isPaired {
-                MainTabView()
+                MainView()
                     .transition(.opacity)
             } else {
                 WelcomeView()
@@ -19,7 +19,7 @@ struct RootView: View {
         .animation(.easeInOut(duration: 0.4), value: app.isPaired)
         .onChange(of: scenePhase) {
             guard scenePhase == .active, app.isPaired else { return }
-            // Back in front: clear the badge and refresh what Home shows.
+            // Back in front: clear the badge and refresh what Today shows.
             UNUserNotificationCenter.current().setBadgeCount(0)
             app.refreshToken += 1
         }

@@ -6,6 +6,12 @@ struct EditableFact: Identifiable, Hashable, Sendable {
     var text: String
 }
 
+/// A fact just removed, and where it was, for Undo.
+struct ForgottenFact: Hashable, Sendable {
+    let text: String
+    let index: Int
+}
+
 @MainActor
 @Observable
 final class MemoryModel {
@@ -21,17 +27,6 @@ final class MemoryModel {
         facts.map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
     }
 
-    /// Notes grouped by topic, keeping the server's order (newest files first).
-    var noteGroups: [(topic: String, items: [String])] {
-        var order: [String] = []
-        var groups: [String: [String]] = [:]
-        for n in notes {
-            if groups[n.meta] == nil { order.append(n.meta) }
-            groups[n.meta, default: []].append(n.text)
-        }
-        return order.map { ($0, groups[$0] ?? []) }
-    }
-
     func load(app: AppModel) async {
         let api = app.api
         do {
@@ -39,7 +34,7 @@ final class MemoryModel {
             async let n = api.notes()
             async let h = api.history(limit: 100)
             let (facts, notes, history) = try await (f, n, h)
-            if !isDirty { setFacts(facts) }
+            if !isDirty && !saving { setFacts(facts) }
             self.notes = notes
             self.history = history
             error = nil
@@ -66,9 +61,47 @@ final class MemoryModel {
         }
     }
 
+    /// Removes one fact. Starts from the server's current list, since the pendant may have
+    /// learned something since this one was loaded. Nil if it didn't work.
+    func forget(_ text: String, app: AppModel) async -> ForgottenFact? {
+        var index: Int?
+        let ok = await change(app: app) { list in
+            index = list.firstIndex(of: text)
+            if let index { list.remove(at: index) }
+        }
+        return ok ? index.map { ForgottenFact(text: text, index: $0) } : nil
+    }
+
+    func restore(_ fact: ForgottenFact, app: AppModel) async -> Bool {
+        await change(app: app) { list in
+            if !list.contains(fact.text) { list.insert(fact.text, at: min(fact.index, list.count)) }
+        }
+    }
+
+    private func change(app: AppModel, _ edit: (inout [String]) -> Void) async -> Bool {
+        guard !saving else { return false }
+        saving = true
+        defer { saving = false }
+        do {
+            var list = try await app.api.memory()
+            edit(&list)
+            setFacts(try await app.api.saveMemory(list))
+            error = nil
+            return true
+        } catch {
+            self.error = app.message(for: error)
+            return false
+        }
+    }
+
     private func setFacts(_ list: [String]) {
         savedFacts = list
-        facts = list.map { EditableFact(text: $0) }
+        // Keep the ids of facts that are still here, so rows stay put.
+        var old = facts
+        facts = list.map { text in
+            guard let i = old.firstIndex(where: { $0.text == text }) else { return EditableFact(text: text) }
+            return old.remove(at: i)
+        }
     }
 
     func filteredHistory(_ query: String) -> [Exchange] {

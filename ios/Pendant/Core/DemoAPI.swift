@@ -7,13 +7,25 @@ actor DemoAPI: PendantAPI {
     private var facts: [String]
     private var settingsStore: [String: SettingValue]
 
+    /// Launch with `-demo -attention` for a very full day and a pendant that needs something.
+    private let attention = ProcessInfo.processInfo.arguments.contains("-attention")
+
     init() {
         let now = Date.now.timeIntervalSince1970
         alarmList = [
             Alarm(id: "a1", at: now + 9 * 60 + 12, label: "Pizza out of the oven", kind: "timer"),
-            Alarm(id: "a2", at: now + 3 * 3600, label: "Call the produce supplier", kind: "reminder"),
+            Alarm(id: "a4", at: now + 31 * 60 + 41, label: "Move the laundry", kind: "timer"),
+            Alarm(id: "a2", at: now + 72 * 60, label: "Call the produce supplier", kind: "reminder"),
+            Alarm(id: "a5", at: now + 222 * 60, label: "Put in the dough order", kind: "reminder"),
+            Alarm(id: "a6", at: now + 432 * 60, label: "Take the bins out", kind: "reminder"),
             Alarm(id: "a3", at: now + 26 * 3600, label: "Dough order for the weekend", kind: "reminder"),
         ]
+        if attention {
+            alarmList += (1...7).map {
+                Alarm(id: "b\($0)", at: now + Double($0) * 5000, label: "Reminder \($0)", kind: "reminder")
+            }
+            alarmList.sort { $0.at < $1.at }
+        }
         inboxItems = [
             InboxItem(id: "i1", title: "Good morning", text: "It's 41° and clear in Jacksonville, high of 58. You have two things on the calendar: the health inspector at 10, and a call with the accountant at 2. Three new emails, one from the landlord about the lease renewal.", t: now - 2 * 3600, read: false, kind: "briefing"),
             InboxItem(id: "i2", title: "Done: Compare cheese suppliers", text: "I compared three mozzarella suppliers within 50 miles. Carolina Dairy is cheapest per pound at $3.42 with free delivery over $200; Atlantic Foods is $3.65 but delivers daily. Details are in your notes under Suppliers.", t: now - 40 * 60, read: false, kind: "job"),
@@ -24,6 +36,10 @@ actor DemoAPI: PendantAPI {
             "Prefers short answers in the morning",
             "Dough order goes in every Thursday",
             "Allergic to shellfish",
+            "Closed on Mondays",
+            "Oven runs at 550 degrees",
+            "Buys produce from two suppliers",
+            "Likes reminders ten minutes early",
         ]
         settingsStore = [
             "CALENDAR_ICS_URLS": SettingValue(kind: "secret", set: true, value: nil),
@@ -49,8 +65,8 @@ actor DemoAPI: PendantAPI {
 
     func status() async throws -> AppStatus {
         AppStatus(pendant: PendantStatus(seen: Date.now.timeIntervalSince1970 - 130, fw: "2026-12-07.2",
-                                         battery: 72, charging: false, away: false, rssi: -58),
-                  latestFirmware: "2026-12-08.1",
+                                         battery: attention ? 9 : 72, charging: false, away: false, rssi: -58),
+                  latestFirmware: "2026-12-07.2",
                   connections: Connections(calendar: true, email: true, premiumVoice: false, instantTranscription: true),
                   push: false, jobs: ["Research POS systems"], unread: inboxItems.filter { !$0.isRead }.count)
     }
