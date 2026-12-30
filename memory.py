@@ -30,7 +30,7 @@ The owner just had this exchange:
 Decide whether the memory should change. Keep only durable facts the OWNER stated about
 themselves, their people, places, businesses, preferences, routines and ongoing projects:
 things that will still matter weeks from now. Do not save: questions they asked, the
-assistant's answers or research, news, weather, one-off errands, timers, anything already
+assistant's answers or research, news, weather, one-off errands, timers, which alerts are on, anything already
 saved, or guesses. If they asked to forget something, remove the matching lines.
 If a new fact replaces an old one, remove the old line and add the new one.
 

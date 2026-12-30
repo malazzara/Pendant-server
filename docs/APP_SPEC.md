@@ -121,6 +121,8 @@ Group them like this:
 - **Voice**: `ELEVENLABS_API_KEY` (secret), `ELEVENLABS_VOICE_ID`. Off = built-in voice.
 - **Hearing**: `DEEPGRAM_API_KEY` (secret). Off = built-in transcription.
 - **Morning briefing**: `BRIEFING_TIME` (time picker, `HH:MM` 24-hour, or `off`).
+- **Heads-up alerts**: `RAIN_ALERTS`, `CALENDAR_ALERTS`, `EMAIL_ALERTS` (choice: on, off). Not in a
+  group in the app yet, so they show under "Other".
 - **Assistant**: `ANTHROPIC_MODEL` (choice: Fast = claude-haiku-5-5, Smarter = claude-sonnet-5-5),
   `OWNER_LOCATION` (e.g. "Jacksonville, North Carolina"), `OWNER_LATLON` ("34.7541,-77.4302").
 - **Push**: `APNS_KEY_ID`, `APNS_TEAM_ID`, `APNS_BUNDLE_ID` (the .p8 key file itself is copied to
@@ -132,7 +134,8 @@ Group them like this:
 The server sends alerts for finished background jobs (`title` "Done: …", custom key `inbox`
 = inbox item id) and the morning briefing ("Good morning"). Tapping one opens Today and
 shows that result. Inbox items come from `GET /v1/inbox` →
-`{"items":[{id,title,text,t,read,kind}], "jobs":[titles]}`; `kind` is `job` or `briefing`.
+`{"items":[{id,title,text,t,read,kind}], "jobs":[titles]}`; `kind` is `job`, `briefing` or
+`nudge` (a heads-up about rain, a calendar event or an email; it goes to read by itself once it's old).
 Mark read with `POST /v1/inbox/{id}/read`.
 
 Buttons (the server sets `aps.category`; the app registers them in `NotificationActions.swift`):

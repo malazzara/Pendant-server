@@ -30,6 +30,18 @@ def forecast(latlon: str | None = None, periods: int = 8) -> str:
     return "\n".join(lines)
 
 
+_hourly_urls: dict[str, str] = {}   # where the hourly forecast for a place lives
+
+
+def hourly(latlon: str, hours: int = 12) -> list[dict]:
+    """The next hours, as the Weather Service lists them (startTime, probabilityOfPrecipitation...)."""
+    lat, lon = [round(float(x), 4) for x in latlon.split(",")]
+    key = f"{lat},{lon}"
+    if key not in _hourly_urls:
+        _hourly_urls[key] = _get(f"https://api.weather.gov/points/{key}")["properties"]["forecastHourly"]
+    return _get(_hourly_urls[key])["properties"]["periods"][:hours]
+
+
 if __name__ == "__main__":
     try:
         print(forecast(sys.argv[1] if len(sys.argv) > 1 else None))

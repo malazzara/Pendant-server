@@ -85,6 +85,46 @@ def calendar_events(start_day: str = "", days: int = 1) -> str:
     return "\n".join(lines)
 
 
+_cal_parsed: dict[str, tuple[str, float, list]] = {}   # link: (what it held, good until, events)
+
+
+def upcoming_events(now: float, ahead: float) -> list[dict]:
+    """Events with a time that start in the next `ahead` seconds: {"title", "start", "location"}.
+    Working through a big calendar takes a while, so that's only redone when it changed."""
+    import hashlib
+    import re
+    import icalendar
+    import recurring_ical_events
+
+    me = _env("EMAIL_ADDRESS").lower()
+    out = {}
+    for url in [u.strip() for u in _env("CALENDAR_ICS_URLS").split(",") if u.strip()]:
+        raw = _ics(url)
+        # Google stamps every download with the time (DTSTAMP): not a change
+        held = hashlib.sha256(re.sub(rb"(?m)^DTSTAMP[^\n]*\n", b"", raw)).hexdigest()
+        was = _cal_parsed.get(url)
+        if not was or was[0] != held or now + ahead > was[1]:
+            start = datetime.fromtimestamp(now, TZ)
+            end = start + timedelta(hours=12)
+            found = []
+            for ev in recurring_ical_events.of(icalendar.Calendar.from_ical(raw)).between(start, end):
+                s = ev.get("DTSTART").dt
+                if not isinstance(s, datetime) or str(ev.get("STATUS") or "").upper() == "CANCELLED":
+                    continue
+                people = ev.get("ATTENDEE") or []
+                if me and any(str(a).lower() == f"mailto:{me}" and a.params.get("PARTSTAT", "").upper() == "DECLINED"
+                              for a in (people if isinstance(people, list) else [people])):
+                    continue
+                s = s if s.tzinfo else s.replace(tzinfo=TZ)
+                found.append({"title": " ".join(str(ev.get("SUMMARY") or "Something").split()),
+                              "start": s.timestamp(), "location": str(ev.get("LOCATION") or "").strip()})
+            was = _cal_parsed[url] = (held, end.timestamp(), found)
+        for e in was[2]:
+            if now < e["start"] <= now + ahead:
+                out[(e["title"], e["start"])] = e   # the same event on two calendars counts once
+    return list(out.values())
+
+
 # ---------------- email (IMAP, read-only) ----------------
 def email_enabled() -> bool:
     return bool(_env("EMAIL_ADDRESS") and _env("EMAIL_APP_PASSWORD"))
@@ -147,6 +187,69 @@ def email_inbox(search: str = "", count: int = 8, unread_only: bool = True) -> s
             imap.logout()
         except Exception:
             pass
+
+
+def new_mail(place: list | None, count: int = 15) -> tuple[list[dict], list]:
+    """Unread mail that arrived after `place`, oldest first, and the new place to pass next time.
+    With no place (the first time) nothing is returned: only mail from now on counts as new."""
+    imap = imaplib.IMAP4_SSL(_env("EMAIL_IMAP_HOST") or "imap.gmail.com", timeout=20)
+    try:
+        imap.login(_env("EMAIL_ADDRESS"), _env("EMAIL_APP_PASSWORD"))
+        imap.select("INBOX", readonly=True)   # read-only: nothing gets marked as read
+        box = int((imap.response("UIDVALIDITY")[1] or [b"0"])[0] or 0)   # changes if mail is renumbered
+        start = int(place[1]) if place and place[0] == box else None
+        _, data = imap.uid("search", None, f"UID {(start or 0) + 1}:*")
+        # "n:*" always includes the very last message, even an old one
+        uids = [int(u) for u in (data[0] or b"").split() if int(u) > (start or 0)]
+        if start is None:
+            return [], [box, max(uids, default=0)]
+        uids = sorted(uids)[:count]
+        if not uids:
+            return [], [box, start]
+        out = []
+        for uid in uids:
+            # the first 60 KB is plenty, and skips big attachments
+            _, parts = imap.uid("fetch", str(uid), "(FLAGS INTERNALDATE BODY.PEEK[]<0.60000>)")
+            part = next((p for p in parts if isinstance(p, tuple)), None)
+            info = b" ".join(p if isinstance(p, bytes) else p[0] for p in parts if p)
+            if not part or b"\\Seen" in info:
+                continue   # gone, or already read somewhere else
+            msg = email.message_from_bytes(part[1])
+            name, addr = email.utils.parseaddr(_decode(msg.get("From")))
+            if addr.lower() == _env("EMAIL_ADDRESS").lower():
+                continue
+            came = imaplib.Internaldate2tuple(info)
+            when = datetime.fromtimestamp(time.mktime(came), TZ) if came else None
+            out.append({"sender": f"{name} <{addr}>" if name else addr, "subject": _decode(msg.get("Subject"))[:200],
+                        "when": f"{when:%A %-I:%M %p}" if when else "just now",
+                        "bulk": bool(msg.get("List-Unsubscribe") or msg.get("List-Id")), "body": _mail_text(msg)})
+        return out, [box, uids[-1]]
+    finally:
+        try:
+            imap.logout()
+        except Exception:
+            pass
+
+
+def _mail_text(msg) -> str:
+    """The message's words, up to 1,500 letters. Falls back to the HTML version."""
+    import html
+    import re
+    for kind in ("text/plain", "text/html"):
+        for p in msg.walk():
+            if p.get_content_type() != kind or "attachment" in str(p.get("Content-Disposition", "")):
+                continue
+            try:
+                text = p.get_payload(decode=True).decode(p.get_content_charset() or "utf-8", "replace")
+            except Exception:
+                continue
+            if kind == "text/html":
+                text = re.sub(r"(?is)<(style|script|head)\b.*?</\1>|<!--.*?-->|<[^>]*>", " ", text)
+                text = html.unescape(text)
+            text = " ".join(text.split())
+            if text:
+                return text[:1500]
+    return ""
 
 
 # ---------------- QuickBooks Online (read-only reports) ----------------

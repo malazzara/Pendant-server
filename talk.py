@@ -118,6 +118,15 @@ TOOLS = [
             "which": {"type": "string"}}},
     },
     {
+        "name": "heads_up_alerts",
+        "description": "The alerts the pendant gives by itself: rain on the way, calendar events coming up, "
+                       "important new email. Turn one kind (or all) on or off, or leave 'on' out to check "
+                       "which are on. Only change them when the owner asks to.",
+        "input_schema": {"type": "object", "required": ["kind"], "properties": {
+            "kind": {"type": "string", "enum": ["rain", "calendar", "email", "all"]},
+            "on": {"type": "boolean"}}},
+    },
+    {
         "name": "daily_briefing",
         "description": "Everything for a rundown of the owner's day: weather, calendar, unread email, timers "
                        "and reminders, finished background tasks. Use for 'what's my day look like', "
@@ -252,6 +261,9 @@ class Talker:
                                                       args.get("end", ""), args.get("company", ""))
             if name == "daily_briefing":
                 return self.gather_briefing()
+            if name == "heads_up_alerts":
+                import nudges
+                return nudges.set_alerts(args.get("kind", ""), args["on"]) if "on" in args else nudges.status_text()
             if name == "set_timer":
                 return events.set_timer(args.get("seconds", 60), args.get("label", ""))
             if name == "set_reminder":

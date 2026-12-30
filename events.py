@@ -120,19 +120,26 @@ def pending_alarms() -> list:
 
 
 # ---------- inbox ----------
-def add_inbox(title: str, text: str, kind: str = "job") -> dict:
+def add_inbox(title: str, text: str, kind: str = "job", expires: float = 0) -> dict:
+    """expires: when a nudge stops being news (a pendant that was off won't chime for it then)."""
     item = {"id": _short_id(), "title": title.strip()[:60], "text": text.strip(), "t": int(time.time()),
             "read": False, "kind": kind}
+    if expires:
+        item["expires"] = int(expires)
     with _lock:
         items = _load(INBOX_FILE)
         if kind == "briefing":   # only the newest briefing matters
             items = [i for i in items if i.get("kind") != "briefing" or i.get("read")]
+        if kind == "nudge":   # they add up: keep a day's worth, so they never push out results
+            items = [i for i in items if i.get("kind") != "nudge" or i["t"] > time.time() - 86400]
         items.append(item)
         _save(INBOX_FILE, items[-50:])
     try:   # tell the phone app too
         import push
         if kind == "briefing":
             push.send("Good morning", "Your briefing is ready on the pendant.", {"inbox": item["id"]})
+        elif kind == "nudge":
+            push.send(item["title"], item["text"], {"inbox": item["id"]})
         else:
             push.send(f"Done: {item['title']}", item["text"], {"inbox": item["id"], "title": item["title"]},
                       category="RESULT")
@@ -141,8 +148,12 @@ def add_inbox(title: str, text: str, kind: str = "job") -> dict:
     return item
 
 
+def _expired(item: dict) -> bool:
+    return 0 < item.get("expires", 0) < time.time()
+
+
 def all_inbox() -> list:
-    return list(reversed(_load(INBOX_FILE)))
+    return [{**i, "read": i.get("read") or _expired(i)} for i in reversed(_load(INBOX_FILE))]
 
 
 def mark_read(item_id: str) -> None:
@@ -155,7 +166,7 @@ def mark_read(item_id: str) -> None:
 
 
 def unread() -> list:
-    return [i for i in _load(INBOX_FILE) if not i.get("read")]
+    return [i for i in _load(INBOX_FILE) if not i.get("read") and not _expired(i)]
 
 
 def get_inbox_item(item_id: str) -> dict | None:

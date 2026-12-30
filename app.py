@@ -82,6 +82,20 @@ def _start_warm_up() -> None:
         import events
         threading.Thread(target=events.briefing_scheduler, daemon=True).start()
         threading.Thread(target=events.alarm_pusher, daemon=True).start()
+        import nudges
+        threading.Thread(target=nudges.Watcher(is_away, about_owner).run, daemon=True).start()
+
+
+def is_away() -> bool:
+    """On a phone hotspot, where the pendant checks in less often."""
+    return bool(_pendant_status.get("away"))
+
+
+def about_owner() -> str:
+    from memory import Memory
+    return Memory(WORKSPACE / "memory.md").as_prompt()
+
+
 _claude_lock = threading.Lock()
 _whisper = None
 _whisper_lock = threading.Lock()
@@ -382,7 +396,9 @@ def get_events(request: Request, authorization: str | None = Header(default=None
         _pendant_status.update({"seen": int(time.time()), "fw": q.get("fw"), "battery": int(q.get("bat", -1)),
                                 "charging": q.get("chg") == "1", "away": q.get("away") == "1",
                                 "ble": q.get("ble") == "1", "rssi": int(q.get("rssi", 0))})
-    inbox = [{"id": i["id"], "title": i["title"], "text": i["text"][:600], "t": i["t"], "kind": i.get("kind", "job")}
+    # the pendant treats a nudge like the briefing: one chime, its own title, a tap reads it out
+    inbox = [{"id": i["id"], "title": i["title"], "text": i["text"][:600], "t": i["t"],
+              "kind": "briefing" if i.get("kind") == "nudge" else i.get("kind", "job")}
              for i in events.unread()]
     return {"now": int(time.time()), "alarms": events.pending_alarms(), "inbox": inbox,
             "jobs": [j["title"] for j in events.running_jobs()], "find": events.take_find()}

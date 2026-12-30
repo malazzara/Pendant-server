@@ -10,7 +10,7 @@ keep explanations plain.
 |---|---|---|
 | Hardware | Waveshare ESP32-S3-Touch-AMOLED-1.75C (Rev 1.1, aluminum case) | 466×466 round AMOLED (CO5300, QSPI), CST9217 touch, AXP2101 power, ES8311 speaker + ES7210 mics, 8 MB PSRAM, 32 MB flash, 2.4 GHz Wi-Fi only |
 | Firmware | `firmware/pendant/` (`pendant.ino` = audio/network/Wi-Fi/alerts, `ui.ino` = LVGL screens) | Arduino core 3.3.10, LVGL 8.4 (objects in PSRAM), Waveshare's libraries |
-| Server | `app.py` + `talk.py`, `events.py`, `memory.py`, `integrations.py`, `settings.py`, `push.py` | FastAPI on a DigitalOcean droplet (Ubuntu 24.04), behind Caddy |
+| Server | `app.py` + `talk.py`, `events.py`, `nudges.py`, `memory.py`, `integrations.py`, `settings.py`, `push.py` | FastAPI on a DigitalOcean droplet (Ubuntu 24.04), behind Caddy |
 | Phone app | `ios/` (being built now) | Spec: `docs/APP_SPEC.md`; build notes: `ios/CLAUDE.md` |
 | UI design | Claude Design canvas "Pendant UI" (artifact ea903ad2-6421-4a03-946d-e06ef7f6fe8a) | Source of the pendant's look; the app should feel like the same family |
 
@@ -52,6 +52,14 @@ updates (nightly at 3 AM when charging); timers/reminders that ring on the penda
 agent jobs with chime + "Done:" alert; morning briefing (7:00 default); long-term memory;
 calendar/email read-only (once connected); premium voice + instant transcription (once keys
 are added); history and notes screens.
+
+## Heads-up nudges (`nudges.py`)
+The pendant speaks up first, 7 AM to 10 PM: rain likely at home within 2 hours (National Weather
+Service hourly forecast), calendar events (30 min ahead if they're at a place, 15 if not), and new
+email Claude judges worth interrupting for. Calendar and email start by themselves once connected.
+On/off: `RAIN_ALERTS`, `CALENDAR_ALERTS`, `EMAIL_ALERTS` (in the app under Settings > Other), or by
+voice ("turn off rain alerts"). They are inbox items of kind `nudge`; `/v1/events` hands them to
+the pendant as `briefing` (one chime, own title, tap to hear). `nudges.json` remembers what was sent.
 
 ## Open work, in Michael's order
 1. **iPhone app v1** (now): see `docs/APP_SPEC.md`. TestFlight, he has a developer account.

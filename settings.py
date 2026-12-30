@@ -25,6 +25,9 @@ EDITABLE = {
     "ELEVENLABS_VOICE_ID": "text",
     "DEEPGRAM_API_KEY": "secret",
     "BRIEFING_TIME": "time",
+    "RAIN_ALERTS": "choice:on|off",      # heads-up nudges (nudges.py)
+    "CALENDAR_ALERTS": "choice:on|off",
+    "EMAIL_ALERTS": "choice:on|off",
     "ANTHROPIC_MODEL": "choice:claude-haiku-5-5|claude-sonnet-5-5",
     "OWNER_LOCATION": "text",
     "OWNER_LATLON": "text",
@@ -32,6 +35,9 @@ EDITABLE = {
     "APNS_TEAM_ID": "text",
     "APNS_BUNDLE_ID": "text",
 }
+
+# What the app shows for a choice nobody has made yet
+DEFAULTS = {"RAIN_ALERTS": "on", "CALENDAR_ALERTS": "on", "EMAIL_ALERTS": "on"}
 
 _lock = threading.Lock()
 _cache: dict = {}
@@ -89,6 +95,6 @@ def public() -> dict:
     """What the app sees: plain values, and only set/not-set for secrets."""
     out = {}
     for k, kind in EDITABLE.items():
-        v = get(k)
+        v = get(k, DEFAULTS.get(k, ""))
         out[k] = {"kind": kind, "set": bool(v), "value": None if kind == "secret" else v}
     return out
