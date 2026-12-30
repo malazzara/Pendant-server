@@ -38,7 +38,10 @@ def owner_location() -> str:
 def owner_latlon() -> str:
     return settings.get("OWNER_LATLON", "34.7541,-77.4302")
 OWNER_TZ = os.environ.get("OWNER_TZ", "America/New_York")
-TALK_MAX_TOKENS = int(os.environ.get("TALK_MAX_TOKENS", "700"))
+# Claude thinks before it answers, and the thinking counts toward this limit. At 700 it could use
+# it all up and say nothing ("name all 50 states"). VOICE_RULES keeps answers short, not this.
+TALK_MAX_TOKENS = int(os.environ.get("TALK_MAX_TOKENS", "4000"))
+THINK_LIGHTLY = {"effort": "low"}  # think less, so the answer starts sooner
 WEB_SEARCHES_PER_QUESTION = int(os.environ.get("WEB_SEARCHES_PER_QUESTION", "3"))
 MEMORY_TURNS = 8  # past question/answer pairs kept for follow-ups
 # Premium voice (optional): ElevenLabs. Without a key the free on-server Piper voice is used.
@@ -372,7 +375,7 @@ class Talker:
         spoken = []
         buf = ""
         for _ in range(6):  # tool rounds
-            with self.client.messages.stream(model=model(), max_tokens=TALK_MAX_TOKENS,
+            with self.client.messages.stream(model=model(), max_tokens=TALK_MAX_TOKENS, output_config=THINK_LIGHTLY,
                                              system=self.system_prompt(), messages=messages, tools=tools) as st:
                 for delta in st.text_stream:
                     if cancel.is_set():   # you interrupted: stop generating
@@ -410,6 +413,8 @@ class Talker:
             spoken.append(buf.strip()); sentences.put(buf.strip())
         answer = " ".join(spoken) or "I don't have an answer for that."
         if not spoken:
+            if not cancel.is_set():
+                print(f"talk: empty answer (stop reason {msg.stop_reason}, {msg.usage.output_tokens} tokens)", flush=True)
             sentences.put(answer)
         self.memory += [{"role": "user", "content": question}, {"role": "assistant", "content": answer}]
         self.memory = self.memory[-2 * MEMORY_TURNS:]
@@ -492,7 +497,7 @@ class Talker:
     def briefing_text(self) -> str:
         data = self.gather_briefing()
         msg = self.client.messages.create(
-            model=model(), max_tokens=600, system=self.system_prompt(),
+            model=model(), max_tokens=TALK_MAX_TOKENS, output_config=THINK_LIGHTLY, system=self.system_prompt(),
             messages=[{"role": "user", "content":
                 "Give me my morning briefing, spoken, about 45 seconds. Open with a short good morning and "
                 "today's weather in one or two sentences (high, low, rain chances). Then today's calendar, "

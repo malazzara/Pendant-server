@@ -77,7 +77,7 @@ class Memory:
                 facts = self.facts()
                 numbered = "\n".join(f"{i + 1}. {f}" for i, f in enumerate(facts)) or "(nothing yet)"
                 msg = self._client.messages.create(
-                    model=MODEL, max_tokens=400,
+                    model=MODEL, max_tokens=2000, output_config={"effort": "low"},   # thinking counts toward the limit
                     messages=[{"role": "user", "content": PROMPT.format(
                         memory=numbered, question=question[:2000], answer=answer[:2000])}],
                 )
