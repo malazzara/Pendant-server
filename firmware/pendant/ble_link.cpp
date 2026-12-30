@@ -315,9 +315,14 @@ static void handshake(const uint8_t *m, size_t n) {
     uint8_t key[32];
     hmac("pendant-ble-1 K", key);
     xSemaphoreTake(txLock, portMAX_DELAY);
-    mbedtls_gcm_setkey(&gcmTx, MBEDTLS_CIPHER_ID_AES, key, 256);
-    mbedtls_gcm_setkey(&gcmChk, MBEDTLS_CIPHER_ID_AES, key, 256);
-    mbedtls_gcm_setkey(&gcmRx, MBEDTLS_CIPHER_ID_AES, key, 256);   // the host task only decrypts once linked
+    // Start each one over before giving it the new key. Espressif's version works out part of the
+    // key (the hash key H) only once per context, so after a reconnect it kept the first link's:
+    // every packet failed its check on the phone, which hung up until the pendant was restarted.
+    for (mbedtls_gcm_context *c : { &gcmTx, &gcmChk, &gcmRx }) {   // the host task only decrypts once linked
+      mbedtls_gcm_free(c);
+      mbedtls_gcm_init(c);
+      mbedtls_gcm_setkey(c, MBEDTLS_CIPHER_ID_AES, key, 256);
+    }
     memset(key, 0, sizeof(key));
     txCounter = 0;
     rxCounter = 0;
