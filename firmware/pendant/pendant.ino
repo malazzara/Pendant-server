@@ -70,7 +70,8 @@
 // Shared-bus mode: the library takes the bus only while it sends a command, so the pixel
 // stream can go out by DMA on our own device on the same bus (lcd_dma.cpp, ui.ino flushCb).
 Arduino_DataBus *bus = new Arduino_ESP32QSPI(LCD_CS, LCD_SCLK, LCD_SDIO0, LCD_SDIO1, LCD_SDIO2, LCD_SDIO3, true);
-Arduino_CO5300 *panel = new Arduino_CO5300(bus, LCD_RESET, 0, LCD_WIDTH, LCD_HEIGHT, 6, 0, 0, 0);
+#define LCD_COL_OFFSET 6   // the panel's first visible column (also used by lcd_dma)
+Arduino_CO5300 *panel = new Arduino_CO5300(bus, LCD_RESET, 0, LCD_WIDTH, LCD_HEIGHT, LCD_COL_OFFSET, 0, 0, 0);
 TouchDrvCST92xx touch;
 XPowersPMU pmu;
 I2SClass i2s;
@@ -646,9 +647,10 @@ void handleTalk() {
   talkUlaw = awayMode || phone;   // 8-bit audio: half the data (full quality stutters over Bluetooth)
   if (phone) { bleSetBusy(true); Serial.println("Talking through the phone (Bluetooth)"); }
   else if (talkUlaw) Serial.println("Away mode: 8-bit audio");
-  Serial.printf("Free internal memory %u KB (largest block %u KB)\n",
+  Serial.printf("Free internal memory %u KB (largest block %u KB), PSRAM %u KB\n",
                 (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024),
-                (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) / 1024));
+                (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) / 1024),
+                (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024));
   xTaskNotifyGive(uploaderHandle);
 
   for (int i = 0; i < 3; i++) i2s.readBytes((char *)chunk, sizeof(chunk));  // drop stale audio and the touch click

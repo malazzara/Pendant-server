@@ -34,6 +34,7 @@ rsync -a --delete --exclude ArduinoJson "$WORK/wsc/examples/arduino/libraries/" 
 sed -i -e 's/^#define LV_MEM_CUSTOM 0/#define LV_MEM_CUSTOM 1/' \
   -e 's/^#define LV_DISP_DEF_REFR_PERIOD .*/#define LV_DISP_DEF_REFR_PERIOD 15/' \
   -e 's/^#define LV_USE_QRCODE 0/#define LV_USE_QRCODE 1/' \
+  -e 's/^#define LV_COLOR_16_SWAP 0/#define LV_COLOR_16_SWAP 1/' \
   -e 's/^#define LV_INDEV_DEF_READ_PERIOD .*/#define LV_INDEV_DEF_READ_PERIOD 15/' \
   -e 's/^    #define LV_THEME_DEFAULT_DARK 0/    #define LV_THEME_DEFAULT_DARK 1/' \
   -e 's|#define LV_MEM_CUSTOM_INCLUDE <stdlib.h>|#define LV_MEM_CUSTOM_INCLUDE <esp32-hal-psram.h>|' \

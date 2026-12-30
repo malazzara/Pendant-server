@@ -46,7 +46,7 @@ static volatile uint32_t connectedAt = 0;
 enum { L_NONE, L_HELLO, L_LINKED };
 static volatile int linkState = L_NONE;
 static uint8_t nonceA[16], nonceB[16];
-static mbedtls_gcm_context gcmTx, gcmRx;
+static mbedtls_gcm_context gcmTx, gcmRx, gcmChk;
 static uint64_t txCounter = 0, rxCounter = 0;
 static SemaphoreHandle_t txLock;
 static volatile bool nudged = false;
@@ -123,28 +123,62 @@ static bool notifyRaw(const uint8_t *wire, size_t len) {
 
 // Encrypt and send one message: [type][...]. If it can't be sent, the two sides' counters
 // would no longer agree, so the link is dropped (the phone reconnects and starts over).
+// The encryption runs in its own small task with its stack in internal memory: the AES hardware
+// works by DMA, and the GCM code keeps scratch data on the caller's stack. From a task whose
+// stack is in PSRAM (audio, uploader, ble) that needs bounce buffers, and when internal memory
+// is short the result can come out wrong without an error: the phone then rejects the packet
+// and hangs up. Every packet is also checked by decrypting it before it goes out.
+static uint8_t sealWire[600], sealPlain[600], sealIv[12], sealCheck[600];
+static size_t sealLen;
+static volatile int sealRc;
+static TaskHandle_t sealTask = nullptr;
+static SemaphoreHandle_t sealDone = nullptr;   // not a task notification: callers use theirs for other things
+static uint32_t sealBad = 0;
+
+static int sealOnce() {
+  int rc = -1;
+  for (int tries = 0; tries < 20; tries++) {   // out of memory for a moment: wait and retry
+    rc = mbedtls_gcm_crypt_and_tag(&gcmTx, MBEDTLS_GCM_ENCRYPT, sealLen, sealIv, 12, nullptr, 0, sealPlain,
+                                   sealWire + 1, TAG_LEN, sealWire + 1 + sealLen);
+    if (rc == 0) {
+      rc = mbedtls_gcm_auth_decrypt(&gcmChk, sealLen, sealIv, 12, nullptr, 0, sealWire + 1 + sealLen, TAG_LEN,
+                                    sealWire + 1, sealCheck);
+      if (rc == 0 && memcmp(sealCheck, sealPlain, sealLen) == 0) return 0;
+      if (sealBad++ < 20)
+        Serial.printf("Bluetooth: a packet came out wrong (%d), sealing it again (internal free %u KB)\n", rc,
+                      (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024));
+      rc = -2;
+    }
+    delay(5);
+  }
+  return rc;
+}
+
+static void sealTaskFn(void *) {
+  for (;;) {
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    sealRc = sealOnce();
+    xSemaphoreGive(sealDone);
+  }
+}
+
 static bool sendSealed(const uint8_t *inner, size_t len) {
-  if (linkState != L_LINKED || len > maxInner()) return false;
-  // All in fixed internal memory: the AES hardware works by DMA, and data on a PSRAM stack needs
-  // a bounce buffer that can't always be had (then the encryption fails and the phone, rightly,
-  // rejects the packet and hangs up).
-  static uint8_t wire[600], plain[600], iv[12];
+  if (linkState != L_LINKED || len > maxInner() || !sealTask) return false;
   xSemaphoreTake(txLock, portMAX_DELAY);
   bool ok = false;
   if (linkState == L_LINKED) {
-    memcpy(plain, inner, len);
-    makeNonce(iv, 2, txCounter);
-    wire[0] = WIRE_SEALED;
-    int rc = -1;
-    for (int tries = 0; tries < 20 && rc != 0; tries++) {   // out of memory for a moment: wait and retry
-      rc = mbedtls_gcm_crypt_and_tag(&gcmTx, MBEDTLS_GCM_ENCRYPT, len, iv, 12, nullptr, 0, plain, wire + 1, TAG_LEN, wire + 1 + len);
-      if (rc != 0) delay(5);
-    }
+    memcpy(sealPlain, inner, len);
+    sealLen = len;
+    makeNonce(sealIv, 2, txCounter);
+    sealWire[0] = WIRE_SEALED;
+    xTaskNotifyGive(sealTask);
+    xSemaphoreTake(sealDone, portMAX_DELAY);
+    int rc = sealRc;
     if (rc != 0) {
       Serial.printf("Bluetooth: couldn't encrypt (%d)\n", rc);   // nothing sent, the counter is unchanged
     } else {
       txCounter++;
-      ok = notifyRaw(wire, 1 + len + TAG_LEN);
+      ok = notifyRaw(sealWire, 1 + len + TAG_LEN);
       if (!ok) requestDrop("couldn't send to the phone");
     }
   }
@@ -208,6 +242,14 @@ class RxCallbacks : public BLECharacteristicCallbacks {
   }
 };
 
+// A phone that keeps hanging up right after connecting (its app crashing, or switched off while
+// iOS still reconnects) would keep the pendant busy every couple of seconds. After 3 quick
+// hang-ups in a row, stop advertising for a while (30 s, doubling to 5 min); a link that holds
+// for 30 s resets it.
+static volatile uint32_t advResumeAt = 0;   // 0 = advertising normally
+static int quickDrops = 0;
+static uint32_t backoffMs = 0;
+
 class ServerCallbacks : public BLEServerCallbacks {
   void onConnect(BLEServer *s, ble_gap_conn_desc *desc) override {
     mtu = 23;
@@ -219,6 +261,17 @@ class ServerCallbacks : public BLEServerCallbacks {
     connHandle = BLE_HS_CONN_HANDLE_NONE;
     linkState = L_NONE;
     failTunnels();
+    if (millis() - connectedAt < 4000) {
+      if (++quickDrops >= 3) {
+        backoffMs = backoffMs ? min(backoffMs * 2, (uint32_t)300000) : 30000;
+        advResumeAt = (millis() + backoffMs) | 1;
+        quickDrops = 0;
+        return;   // the ble task starts advertising again later
+      }
+    } else {
+      quickDrops = 0;
+      if (millis() - connectedAt > 30000) backoffMs = 0;
+    }
     BLEDevice::startAdvertising();
   }
   void onMtuChanged(BLEServer *s, ble_gap_conn_desc *desc, uint16_t m) override { mtu = m; }
@@ -258,6 +311,7 @@ static void handshake(const uint8_t *m, size_t n) {
     hmac("pendant-ble-1 K", key);
     xSemaphoreTake(txLock, portMAX_DELAY);
     mbedtls_gcm_setkey(&gcmTx, MBEDTLS_CIPHER_ID_AES, key, 256);
+    mbedtls_gcm_setkey(&gcmChk, MBEDTLS_CIPHER_ID_AES, key, 256);
     mbedtls_gcm_setkey(&gcmRx, MBEDTLS_CIPHER_ID_AES, key, 256);   // the host task only decrypts once linked
     memset(key, 0, sizeof(key));
     txCounter = 0;
@@ -295,6 +349,11 @@ static void bleTask(void *) {
       lastDropReason = 0;
       // 0x213 = the phone hung up, 0x208 = signal lost (supervision timeout), 0x216 = we hung up
       Serial.printf("Bluetooth: disconnected (reason 0x%x)\n", r);
+      if (advResumeAt) Serial.printf("Bluetooth: the phone keeps hanging up; pausing for %u s\n", (unsigned)(backoffMs / 1000));
+    }
+    if (advResumeAt && (int32_t)(millis() - advResumeAt) >= 0) {
+      advResumeAt = 0;
+      BLEDevice::startAdvertising();
     }
     if (dropRequested) {
       dropRequested = false;
@@ -314,6 +373,7 @@ void bleInit(const char *token, const char *fwBuild) {
   for (BleTunnel *t : tunnels) t->ring = (uint8_t *)ps_malloc(RX_CAP);
   if (!bleTalk.ring || !bleNet.ring) { Serial.println("Bluetooth: no memory, staying off"); return; }
   mbedtls_gcm_init(&gcmTx);
+  mbedtls_gcm_init(&gcmChk);
   mbedtls_gcm_init(&gcmRx);
 
   BLEDevice::init("Pendant");
@@ -335,6 +395,11 @@ void bleInit(const char *token, const char *fwBuild) {
   BLEDevice::startAdvertising();
   ble_gap_event_listener_register(&gapListener, gapEvent, nullptr);
   ready = true;
+  sealDone = xSemaphoreCreateBinary();
+  if (xTaskCreatePinnedToCore(sealTaskFn, "seal", 4096, nullptr, 5, &sealTask, 0) != pdPASS) {   // internal stack, on purpose
+    sealTask = nullptr;
+    Serial.println("Bluetooth: no memory for the encryption task");
+  }
   xTaskCreatePinnedToCoreWithCaps(bleTask, "ble", 6144, nullptr, 4, nullptr, 0, MALLOC_CAP_SPIRAM);   // never touches flash
   Serial.println("Bluetooth: waiting for the phone");
 }
