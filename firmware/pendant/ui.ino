@@ -1751,15 +1751,25 @@ void uiLoop() {
 
   lv_timer_handler();
 
-  // PWR button: Wi-Fi setup
+  // PWR (top) button: a quick press turns the screen off or on, like a phone.
+  // (Holding it ~6 s powers off: that's the power chip itself.) Wi-Fi setup lives in
+  // Settings > Wi-Fi > Add a network; the button still closes setup if it's open.
   if (pmuOk && now - lastPmu > 200) {
     lastPmu = now;
     pmu.getIrqStatus();
     if (pmu.isPekeyShortPressIrq()) {
-      wakeScreen();
-      // the same button closes setup, even while it's still starting (scanning for networks)
-      if (portalActive || state == WIFI_SETUP) { portalCloseRequest = true; if (cur == S_SETUP) go(S_HOME, LV_SCR_LOAD_ANIM_FADE_ON); }
-      else portalOpenRequest = true;
+      if (portalActive || state == WIFI_SETUP) {
+        wakeScreen();
+        portalCloseRequest = true;
+        if (cur == S_SETUP) go(S_HOME, LV_SCR_LOAD_ANIM_FADE_ON);
+      } else if (screenOff) {
+        wakeScreen();
+      } else if (!talkHeld && (state == IDLE || state == NO_WIFI || state == SHOW_ERROR)) {
+        screenOff = true;   // same as falling asleep on its own
+        alertRinging = false;
+        panelBrightness(0);
+        if (cur != S_HOME && !(cur == S_ALERT && alertKind)) { cur = S_HOME; lv_scr_load(scr[S_HOME]); orbForScreen(S_HOME); }
+      }
     }
     pmu.clearIrqStatus();
   }
