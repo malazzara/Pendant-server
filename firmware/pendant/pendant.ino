@@ -84,6 +84,7 @@ Preferences prefs;
 volatile State state = BOOTING;
 volatile bool talkHeld = false;
 volatile bool stopPlayback = false;
+volatile uint32_t touchedAt = 0;      // the last moment a finger was on the screen (set by ui.ino)
 volatile float micLevel = 0;          // 0..1, drives the listening orb
 volatile uint32_t replyEpoch = 0;     // bumps when more of the answer arrives
 volatile uint32_t questionEpoch = 0;  // bumps when the transcript arrives
@@ -364,8 +365,11 @@ int serverRequest(const char *method, const String &path, String &body, uint32_t
       BodyReader rd(&bleNet, chunked);
       static uint8_t buf[512];
       size_t got;
+      uint32_t bodyT0 = millis();
       while ((length < 0 || (int32_t)body.length() < length) && (got = rd.readSome(buf, sizeof(buf), timeoutMs)) > 0)
         body.concat((const char *)buf, got);
+      if ((length >= 0 && (int32_t)body.length() < length) || millis() - bodyT0 > 1000)
+        Serial.printf("  got %u of %d bytes in %u ms\n", (unsigned)body.length(), (int)length, (unsigned)(millis() - bodyT0));
     }
     if (code > 0) bleNet.stop();
     bleSetBusy(false);
@@ -473,7 +477,12 @@ void fetchHistory() {
   int code = serverRequest("GET", "/v1/history?limit=30", body, 15000);
   serverOk = code == 200;
   JsonDocument doc;
-  if (code != 200 || deserializeJson(doc, body)) { historyReady = true; historyFresh = true; return; }
+  DeserializationError bad = code == 200 ? deserializeJson(doc, body) : DeserializationError(DeserializationError::EmptyInput);
+  if (bad) {
+    Serial.printf("History didn't load: status %d, %u bytes, %s\n", code, (unsigned)body.length(), bad.c_str());
+    historyReady = true; historyFresh = true; return;
+  }
+  Serial.printf("History: %u bytes, %u items\n", (unsigned)body.length(), (unsigned)doc["items"].size());
   std::vector<HistoryItem> items;
   for (JsonObject it : doc["items"].as<JsonArray>()) {
     items.push_back(HistoryItem{ String((const char *)(it["q"] | "")), String((const char *)(it["a"] | "")), (time_t)it["t"].as<long>() });
@@ -769,10 +778,11 @@ void handleTalk() {
   holdAnswer();
 }
 
-// keep the answer up a little after the audio ends (longer in quiet mode)
+// Keep the answer up a little after the audio ends (longer in quiet mode), so you can read it and
+// ask a follow-up. Never leave while a finger is down: that may be the start of a hold to talk.
 void holdAnswer() {
-  int holdTenths = setQuiet ? 120 : 40;
-  for (int i = 0; i < holdTenths && !stopPlayback && !talkHeld; i++) delay(100);
+  uint32_t t0 = millis(), holdMs = setQuiet ? 12000 : 8000;
+  while (!stopPlayback && !talkHeld && (millis() - t0 < holdMs || millis() - touchedAt < 600)) delay(50);
   if (state == SPEAKING || state == THINKING) state = IDLE;
 }
 
@@ -783,14 +793,18 @@ int readReply(BodyReader &rd, uint32_t tStart, String &question, String &answer,
   const size_t PAYLOAD_MAX = 65536;
   if (!payload) payload = (uint8_t *)ps_malloc(PAYLOAD_MAX);
   bool speakerOn = false, finished = false;
+  uint32_t gaps = 0, gapMs = 0;   // times the sound had to wait for data (you hear it cut out)
   stopPlayback = false;
 
   while (!stopPlayback) {
     uint8_t h[4];
+    uint32_t waitT0 = millis();
     if (!rd.read(h, 4, 60000)) break;
     uint32_t n = h[1] | (h[2] << 8) | ((uint32_t)h[3] << 16);
     if (n > PAYLOAD_MAX || (n && !rd.read(payload, n, 30000))) break;
     char kind = (char)h[0];
+    uint32_t waited = millis() - waitT0;
+    if (speakerOn && kind == 'A' && waited > 200) { gaps++; gapMs += waited; }
     if (kind == 'T' || kind == 'S' || kind == 'E') {
       String text;
       text.concat((const char *)payload, n);
@@ -817,7 +831,8 @@ int readReply(BodyReader &rd, uint32_t tStart, String &question, String &answer,
     }
   }
   if (speakerOn) { speakerSilence(); digitalWrite(PA, LOW); }
-  Serial.printf("Reply done in %u ms (%s)\n", (unsigned)(millis() - tStart), finished ? "complete" : stopPlayback ? "stopped" : "cut off");
+  Serial.printf("Reply done in %u ms (%s), sound waited %u times (%u ms)\n", (unsigned)(millis() - tStart),
+                finished ? "complete" : stopPlayback ? "stopped" : "cut off", (unsigned)gaps, (unsigned)gapMs);
   return finished ? 0 : 1;
 }
 
@@ -958,7 +973,7 @@ void speakInbox() {
   if (phone) { bleTalk.stop(); bleSetBusy(false); } else http.end();
   if (how == 2) { state = SHOW_ERROR; return; }
   holdAnswer();
-  if (state != IDLE && state != SHOW_ERROR) state = IDLE;
+  if (state != IDLE && state != SHOW_ERROR && state != LISTENING) state = IDLE;   // LISTENING: you interrupted
 }
 
 // ---------------- wireless updates ----------------
@@ -1051,6 +1066,10 @@ void audioTask(void *) {
     while (bargeIn) {   // interrupted mid-answer: the old answer has stopped, start listening
       bargeIn = false;
       if (talkHeld) { Serial.println("Interrupted: listening"); state = LISTENING; handleTalk(); }
+      else if (state == LISTENING) {   // let go before the old answer had stopped: nothing to record
+        Serial.println("Interrupted: let go early");
+        state = IDLE;
+      }
     }
     checkAlarms();
     if (wantSpeakInbox) { wantSpeakInbox = false; speakInbox(); }
@@ -1483,6 +1502,9 @@ void setup() {
   touch.reset();
   touch.setMaxCoordinates(LCD_WIDTH, LCD_HEIGHT);
   touch.setMirrorXY(true, true);
+  // Wire already has the whole answer when it returns, so never wait for more bytes: by default a
+  // reading the touch chip didn't answer held up the screen for a full second.
+  Wire.setTimeout(2);
 
   uiInit();   // display + all screens (ui.ino)
 
@@ -1527,5 +1549,5 @@ void setup() {
 
 void loop() {
   uiLoop();   // ui.ino
-  delay(5);
+  delay(uiPause());
 }

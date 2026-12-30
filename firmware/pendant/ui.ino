@@ -521,9 +521,95 @@ static void listText(lv_draw_ctx_t *dc, const char *t, int len, const lv_font_t 
   lv_draw_label(dc, &d, &a, buf, NULL);
 }
 
-static void listDraw(lv_event_t *e) {
-  CurvedList *l = (CurvedList *)lv_event_get_user_data(e);
-  lv_draw_ctx_t *dc = lv_event_get_draw_ctx(e);
+// The same line, much faster. Finding out what fits and drawing letters through LVGL cost most of
+// a frame, and was redone for every 16-line strip of it. Here a line is measured once and kept, and
+// its letters are copied straight into the strip: they sit on one plain color, so the 16 shades of
+// a letter's edge are worked out once per line.
+#define LINE_CACHE 24   // more than are ever on the screen at once
+static ListLine *lineCache = nullptr;
+static uint32_t lineClock = 0;
+
+static bool glyphOf(const lv_font_t *f, uint32_t c, uint32_t next, int x, ListGlyph *g) {
+  lv_font_glyph_dsc_t d;
+  bool ok = lv_font_get_glyph_dsc(f, &d, c, next);
+  g->x = x + (ok ? d.ofs_x : 0);
+  g->end = x + d.adv_w;
+  g->w = ok ? d.box_w : 0;
+  g->h = ok ? d.box_h : 0;
+  g->top = ok ? f->line_height - f->base_line - d.box_h - d.ofs_y : 0;
+  g->bits = g->w && g->h ? lv_font_get_glyph_bitmap(d.resolved_font, c) : nullptr;
+  g->space = c == ' ';
+  return ok;
+}
+
+static void listLinesForget(CurvedList *l) {   // its rows changed
+  if (lineCache) for (int i = 0; i < LINE_CACHE; i++) if (lineCache[i].list == l) lineCache[i].list = nullptr;
+}
+
+static ListLine *lineOf(CurvedList *l, int row, int part, const char *t, int len, const lv_font_t *f) {
+  if (!lineCache) {
+    lineCache = (ListLine *)ps_calloc(LINE_CACHE, sizeof(ListLine));
+    if (!lineCache) return nullptr;
+  }
+  ListLine *old = &lineCache[0];
+  lineClock++;
+  for (int i = 0; i < LINE_CACHE; i++) {
+    ListLine *c = &lineCache[i];
+    if (c->list == l && c->row == row && c->part == part) { c->used = lineClock; return c; }
+    if (!c->list) { if (old->list) old = c; }
+    else if (old->list && c->used < old->used) old = c;
+  }
+  old->list = l; old->row = row; old->part = part; old->used = lineClock; old->count = 0;
+  uint32_t at = 0;
+  int x = 0;
+  while (at < (uint32_t)len && old->count < 80 && x <= 336) {   // no line is wider than 336
+    uint32_t c = _lv_txt_encoded_next(t, &at), j = at, next = at < (uint32_t)len ? _lv_txt_encoded_next(t, &j) : 0;
+    ListGlyph *g = &old->g[old->count++];
+    glyphOf(f, c, next, x, g);
+    x = g->end;
+  }
+  return old;
+}
+
+static void blitGlyph(const ListGlyph *g, int x, int y, const lv_color_t *shade, lv_color_t *buf, int bw, const lv_area_t *clip) {
+  const uint16_t bg = shade[0].full;
+  if (!g->bits) return;
+  y += g->top;
+  int x0 = max(0, clip->x1 - x), x1 = min((int)g->w, clip->x2 - x + 1);
+  int y0 = max(0, clip->y1 - y), y1 = min((int)g->h, clip->y2 - y + 1);
+  for (int r = y0; r < y1; r++) {
+    lv_color_t *d = buf + (y + r) * bw + x;
+    int n = r * g->w + x0;   // 4 bits each, one after the other
+    for (int c = x0; c < x1; c++, n++) {
+      uint8_t b = g->bits[n >> 1], v = n & 1 ? b & 15 : b >> 4;
+      if (v) d[c] = d[c].full == bg ? shade[v] : lv_color_mix(shade[15], d[c], v * 17);   // letters can touch
+    }
+  }
+}
+
+static void listLine(lv_draw_ctx_t *dc, CurvedList *l, int row, int part, const char *t, int len, const lv_font_t *f,
+                     uint32_t color, float bright, lv_color_t bg, int x, int y, int w) {
+  if (y > dc->clip_area->y2 || y + lv_font_get_line_height(f) < dc->clip_area->y1 || !len) return;
+  ListLine *ln = lineOf(l, row, part, t, len, f);
+  if (!ln) { listText(dc, t, len, f, color, bright, x, y, w); return; }
+  lv_color_t shade[16], ink = lv_color_mix(lv_color_hex(color), lv_color_black(), (uint8_t)(255 * bright));
+  for (int i = 0; i < 16; i++) shade[i] = lv_color_mix(ink, bg, i * 17);
+  int bw = lv_area_get_width(dc->buf_area);
+  lv_color_t *buf = (lv_color_t *)dc->buf - dc->buf_area->y1 * bw - dc->buf_area->x1;
+  int n = ln->count;
+  if (n && ln->g[n - 1].end > w) {   // too long: cut it and end with dots
+    ListGlyph dots;
+    glyphOf(f, 0x2026, 0, 0, &dots);
+    while (n > 0 && ln->g[n - 1].end + dots.end > w) n--;
+    while (n > 0 && ln->g[n - 1].space) n--;
+    int at = n ? ln->g[n - 1].end : 0;
+    blitGlyph(&dots, x + at + dots.x, y, shade, buf, bw, dc->clip_area);
+  }
+  for (int i = 0; i < n; i++) blitGlyph(&ln->g[i], x + ln->g[i].x, y, shade, buf, bw, dc->clip_area);
+}
+
+
+static void listPaint(CurvedList *l, lv_draw_ctx_t *dc) {
   lv_area_t clip;
   if (!_lv_area_intersect(&clip, dc->clip_area, &l->box->coords)) return;
   const lv_area_t *was = dc->clip_area;
@@ -549,12 +635,11 @@ static void listDraw(lv_event_t *e) {
     int y = oy + mid - 15 - r.lines * 14;
     const char *t = r.title.c_str();
     int len = r.title.length();
-    if (r.lines == 1) listText(dc, t, len, &font_inter_24, COL_TEXT, (1 - 0.5f * far) * k, ox + x, y, w);
-    else {
-      listText(dc, t, r.split, &font_inter_24, COL_TEXT, (1 - 0.5f * far) * k, ox + x, y, w);
-      listText(dc, t + r.next, len - r.next, &font_inter_24, COL_TEXT, (1 - 0.5f * far) * k, ox + x, y + 28, w);
-    }
-    listText(dc, r.sub.c_str(), r.sub.length(), &font_inter_20, r.color, (1 - 0.4f * far) * k, ox + x, y + r.lines * 28 + 4, w);
+    float bright = (1 - 0.5f * far) * k;
+    lv_color_t bg = i == l->pressed ? lv_color_hex(0x18181B) : lv_color_black();
+    listLine(dc, l, i, 0, t, r.lines == 1 ? len : r.split, &font_inter_24, COL_TEXT, bright, bg, ox + x, y, w);
+    if (r.lines > 1) listLine(dc, l, i, 1, t + r.next, len - r.next, &font_inter_24, COL_TEXT, bright, bg, ox + x, y + 28, w);
+    listLine(dc, l, i, 2, r.sub.c_str(), r.sub.length(), &font_inter_20, r.color, (1 - 0.4f * far) * k, bg, ox + x, y + r.lines * 28 + 4, w);
   }
   if (l->rows.empty() && l->empty) {
     lv_draw_label_dsc_t d;
@@ -569,10 +654,10 @@ static void listDraw(lv_event_t *e) {
   dc->clip_area = was;
 }
 
+static void listDraw(lv_event_t *e) { listPaint((CurvedList *)lv_event_get_user_data(e), lv_event_get_draw_ctx(e)); }
+
 // The ticks at the left edge turn as the list scrolls, past a marker that stays put.
-static void listTicksDraw(lv_event_t *e) {
-  CurvedList *l = (CurvedList *)lv_event_get_user_data(e);
-  lv_draw_ctx_t *dc = lv_event_get_draw_ctx(e);
+static void ticksPaint(CurvedList *l, lv_draw_ctx_t *dc) {
   lv_obj_t *o = l->ticks;
   lv_area_t clip;
   if (!_lv_area_intersect(&clip, dc->clip_area, &o->coords)) return;
@@ -581,15 +666,28 @@ static void listTicksDraw(lv_event_t *e) {
   int bw = lv_area_get_width(dc->buf_area);
   int opa = lv_obj_get_style_opa_recursive(o, LV_PART_MAIN);
   float cx = o->coords.x1 + RING_C, cy = o->coords.y1 + RING_C;
-  float turn = fmodf(lv_obj_get_scroll_y(l->box) / 226.0f / DEG, 5);   // the ticks move with the rows' left ends
-  for (float a = 200 - turn; a <= 340; a += 5) {
-    if (a < 200) continue;
-    float y = cy - 226 * cosf(a * DEG), y2 = cy - 216 * cosf(a * DEG);
+  // where the ticks are: worked out once per frame, not for every strip of it
+  static float ts[32], tc[32];
+  static int ticks = 0, tickScroll = INT_MIN;
+  int scroll = lv_obj_get_scroll_y(l->box);
+  if (scroll != tickScroll) {
+    tickScroll = scroll;
+    ticks = 0;
+    float turn = fmodf(scroll / 226.0f / DEG, 5);   // the ticks move with the rows' left ends
+    for (float a = 200 - turn; a <= 340 && ticks < 32; a += 5) {
+      if (a < 200) continue;
+      ts[ticks] = sinf(a * DEG); tc[ticks++] = -cosf(a * DEG);
+    }
+  }
+  for (int i = 0; i < ticks; i++) {
+    float y = cy + 226 * tc[i], y2 = cy + 216 * tc[i];
     if (max(y, y2) + 3 < clip.y1 || min(y, y2) - 3 > clip.y2) continue;
-    drawTick(buf, bw, dc->buf_area->x1, dc->buf_area->y1, &clip, cx, cy, a, 216, 226, 2, lv_color_hex(COL_TICK), opa);
+    drawCapsule(buf, bw, dc->buf_area->x1, dc->buf_area->y1, &clip, cx + 216 * ts[i], cy + 216 * tc[i], cx + 226 * ts[i], y, 2, lv_color_hex(COL_TICK), opa);
   }
   drawTick(buf, bw, dc->buf_area->x1, dc->buf_area->y1, &clip, cx, cy, 270, 200, 226, 6, lv_color_hex(COL_TEAL), opa);
 }
+
+static void listTicksDraw(lv_event_t *e) { ticksPaint((CurvedList *)lv_event_get_user_data(e), lv_event_get_draw_ctx(e)); }
 
 static void listEvent(lv_event_t *e) {
   CurvedList *l = (CurvedList *)lv_event_get_user_data(e);
@@ -660,6 +758,7 @@ static void setRows(CurvedList *l, std::vector<ListRow> &rows, const char *empty
       r.lines = 2; r.split = space; r.next = space + 1;
     }
     l->rows.swap(rows);
+    listLinesForget(l);
     l->empty = empty;
     l->pressed = -1;
     lv_obj_update_layout(l->box);   // before the first visit it has no height yet
@@ -1040,10 +1139,10 @@ static void startTalk() {
     return;
   }
   if (state == SPEAKING && recStereo) {   // interrupt: stop the answer and listen right away
+    state = LISTENING;   // first: the audio task goes home only from an answer
     talkHeld = true;
     bargeIn = true;
     stopPlayback = true;
-    state = LISTENING;
     return;
   }
   if ((state == IDLE || state == SHOW_ERROR) && recStereo) {
@@ -1105,6 +1204,65 @@ static void flushCb(lv_disp_drv_t *d, const lv_area_t *a, lv_color_t *px) {
   lcdDmaDraw(a->x1, a->y1, w, h, (uint16_t *)&px->full);   // returns at once; flushDone runs when sent
 }
 
+// Scrolling a list, the fast way. For every 16-line strip LVGL goes through every object on the
+// screen again, which took longer than drawing the text (about 20 of the 36 ms a frame took).
+// While only the list itself changed, and nothing lies over it, paint the strips here instead.
+static uint32_t listFastFrames = 0;
+
+static bool othersIn(const lv_area_t *a, lv_obj_t *parent, CurvedList *l) {   // does anything but the list show here?
+  for (uint32_t i = 0; i < lv_obj_get_child_cnt(parent); i++) {
+    lv_obj_t *o = lv_obj_get_child(parent, i);
+    lv_area_t common;
+    if (o == l->box || o == l->ticks || lv_obj_has_flag(o, LV_OBJ_FLAG_HIDDEN)) continue;
+    if (lv_obj_get_style_opa(o, LV_PART_MAIN) <= LV_OPA_MIN) continue;
+    if (lv_obj_check_type(o, &lv_img_class) && lv_obj_get_style_img_opa(o, LV_PART_MAIN) <= LV_OPA_MIN) continue;   // the orb, put away
+    if (_lv_area_intersect(&common, &o->coords, a)) return true;
+  }
+  return false;
+}
+
+static void listRefr(lv_timer_t *t) {
+  lv_disp_t *disp = (lv_disp_t *)t->user_data;
+  CurvedList *l = nullptr;
+  for (CurvedList *c : { &histList, &notesList, &wifiList, &setList })
+    if (c->box && lv_obj_get_screen(c->box) == disp->act_scr) l = c;
+  if (l && lcdDma && disp->inv_p && !disp->prev_scr && !disp->scr_to_load) {
+    lv_obj_update_layout(disp->act_scr);
+    int kept = 0;
+    uint32_t t0 = lv_tick_get(), px = 0;
+    for (int i = 0; i < disp->inv_p; i++) {
+      lv_area_t a = disp->inv_areas[i];
+      int w = lv_area_get_width(&a);
+      if (w * 2 > (int)drawBuf.size || othersIn(&a, disp->act_scr, l) || othersIn(&a, lv_layer_top(), l) || othersIn(&a, lv_layer_sys(), l)) {
+        disp->inv_areas[kept++] = a;
+        continue;
+      }
+      _lv_refr_set_disp_refreshing(disp);
+      lv_draw_ctx_t *dc = dispDrv.draw_ctx;
+      int step = (drawBuf.size / w) & ~1;   // the panel wants even rows
+      for (int y = a.y1; y <= a.y2; y += step) {
+        lv_area_t part = { a.x1, (lv_coord_t)y, a.x2, (lv_coord_t)min(y + step - 1, (int)a.y2) };
+        int n = lv_area_get_size(&part);
+        dc->buf = drawBuf.buf_act;
+        dc->buf_area = &part;
+        dc->clip_area = &part;
+        memset(dc->buf, 0, n * sizeof(lv_color_t));   // black
+        listPaint(l, dc);
+        ticksPaint(l, dc);
+        while (drawBuf.flushing) {}   // the other buffer is still on its way to the screen
+        drawBuf.flushing = 1;
+        drawBuf.flushing_last = 0;
+        flushCb(&dispDrv, &part, (lv_color_t *)drawBuf.buf_act);
+        drawBuf.buf_act = drawBuf.buf_act == drawBuf.buf1 ? drawBuf.buf2 : drawBuf.buf1;
+        px += n;
+      }
+    }
+    disp->inv_p = kept;
+    if (px) { listFastFrames++; if (!kept) monitorCb(&dispDrv, lv_tick_elaps(t0), px); }
+  }
+  _lv_disp_refr_timer(t);   // the rest, the normal way
+}
+
 
 // TEMP: frame-time meter (prints every 2 s while the screen is changing)
 static uint32_t perfFrames = 0, perfMs = 0, perfMax = 0, perfPx = 0, perfT0 = 0;
@@ -1126,11 +1284,56 @@ static void rounderCb(lv_disp_drv_t *d, lv_area_t *a) {   // the panel wants eve
   if (a->y2 % 2 == 0) a->y2++;
 }
 
+// Reads the touch chip: 1 = finger down (x, y set), 0 = no finger, -1 = the chip didn't answer.
+// Same exchange as the library's getPoint(), which can't tell "no finger" from "no answer".
+static int touchRead(int16_t &x, int16_t &y) {
+  uint8_t b[15];
+  Wire.beginTransmission(0x5A);
+  Wire.write(0xD0); Wire.write(0x00);
+  if (Wire.endTransmission() != 0) return -1;
+  if (Wire.requestFrom((uint8_t)0x5A, (size_t)sizeof(b)) != sizeof(b)) return -1;
+  if (Wire.readBytes(b, sizeof(b)) != sizeof(b)) return -1;
+  Wire.beginTransmission(0x5A);
+  Wire.write(0xD0); Wire.write(0x00); Wire.write(0xAB);
+  if (Wire.endTransmission() != 0) return -1;
+  int fingers = b[5] & 0x7F;
+  if (b[6] != 0xAB || fingers == 0 || fingers > 2 || (b[0] & 0x0F) != 0x06) return 0;
+  x = LCD_WIDTH - ((b[1] << 4) | (b[3] >> 4));     // the panel is mounted upside down
+  y = LCD_HEIGHT - ((b[2] << 4) | (b[3] & 0x0F));
+  return 1;
+}
+
+// The touch chip sometimes stops answering (seen while holding to talk) and stays that way, which
+// left the pendant deaf to touch until a restart. After a few missed answers in a row, reset it.
+static int touchPoll(int16_t &x, int16_t &y) {
+  static int misses = 0;
+  static uint32_t resetAt = 0, resets = 0;
+  if (resetAt && millis() - resetAt < 80) return -1;   // starting up again
+  int r = touchRead(x, y);
+  if (r >= 0) {
+    if (misses >= 5) Serial.printf("Touch: answering again after %d missed readings\n", misses);
+    misses = 0;
+    return r;
+  }
+  if (++misses >= 5 && (!resetAt || millis() - resetAt > 1000)) {
+    Serial.printf("Touch: no answer %d times, resetting the touch chip (reset %u)\n", misses, (unsigned)++resets);
+    touch.reset();
+    resetAt = millis() | 1;
+  }
+  return -1;
+}
+
 static void touchCb(lv_indev_drv_t *drv, lv_indev_data_t *data) {
-  int16_t x[10], y[10];
+  int16_t x[1], y[1];
   static uint32_t lastDownMs = 0;
-  bool down = touch.getPoint(x, y, touch.getSupportTouchPoint()) > 0;
-  if (down) lastDownMs = millis();
+  int got = touchPoll(x[0], y[0]);
+  bool down = got > 0;
+  if (down) lastDownMs = touchedAt = millis();
+  // No answer says nothing about the finger: keep the touch as it was while the chip recovers.
+  if (got < 0 && pressing && millis() - lastDownMs < 600) {
+    data->point.x = lastX; data->point.y = lastY; data->state = swipeFired ? LV_INDEV_STATE_REL : LV_INDEV_STATE_PR;
+    return;
+  }
   // While you hold to talk, the touch chip sometimes misses a reading for a frame or two.
   // Only count it as letting go once the finger has been off for a moment, or a blip
   // would send the question mid-sentence.
@@ -1716,6 +1919,7 @@ void uiInit() {
   dispDrv.monitor_cb = monitorCb;
   dispDrv.draw_buf = &drawBuf;
   lv_disp_t *disp = lv_disp_drv_register(&dispDrv);
+  lv_timer_set_cb(_lv_disp_get_refr_timer(disp), listRefr);
   lv_theme_t *th = lv_theme_default_init(disp, lv_color_hex(COL_BLUE), lv_color_hex(0xFF6252), true, &font_inter_20);
   lv_disp_set_theme(disp, th);
 
@@ -1741,6 +1945,10 @@ void uiInit() {
   lv_timer_handler();
 
 }
+
+
+// How long to rest between rounds (ms): shorter while something moves under your finger.
+int uiPause() { return pressing || lv_anim_count_running() ? 1 : 5; }
 
 void uiLoop() {
   static State lastState = BOOTING;
@@ -1807,6 +2015,13 @@ void uiLoop() {
   }
   if (cur == S_ALERT && !alertKind && !wantSpeakInbox && state == IDLE) go(S_HOME, LV_SCR_LOAD_ANIM_FADE_ON);
   if (alertRinging && cur != S_ALERT && seenAlert == alertEpoch) alertRinging = false;
+
+  // safety net: "listening" with nobody holding and nothing recording must never last
+  static uint32_t strayListen = 0;
+  if (state == LISTENING && !talkHeld && !talkActive) {
+    if (!strayListen) strayListen = now | 1;
+    else if (now - strayListen > 2000) { Serial.println("Listening got stuck: back to home"); state = IDLE; strayListen = 0; }
+  } else strayListen = 0;
 
   // follow the audio/network task
   State st = state;
@@ -1920,7 +2135,9 @@ void uiLoop() {
   if (alertEpoch != lastAlertSeen && cur == S_ALERT) { lastAlertSeen = alertEpoch; alertShownAt = now; }
   bool alertFresh = alertKind && now - alertShownAt < 120000;
   bool idle = (st == IDLE || st == NO_WIFI) && !portalActive && !pressing && !alertFresh;
-  if (idle && setSleepSec > 0 && !screenOff && now - lastActivity > (uint32_t)setSleepSec * 1000) {
+  // millis(), not `now`: waking up in this same pass sets lastActivity later than `now`, and the
+  // difference wrapped around to "idle for weeks", so the screen went right back to sleep
+  if (idle && setSleepSec > 0 && !screenOff && millis() - lastActivity > (uint32_t)setSleepSec * 1000) {
     if (pluggedIn && cur != S_CHARGING && !alertKind) {
       go(S_CHARGING, LV_SCR_LOAD_ANIM_FADE_ON);
       lastActivity = now;

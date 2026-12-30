@@ -58,6 +58,11 @@ static volatile size_t hsLen = 0;
 static volatile bool dropRequested = false;
 static const char *volatile dropWhy = nullptr;
 
+// how fast the link should be (see keepSpeed)
+static int busyCount = 0;
+static volatile uint32_t busyEnded = 0;
+static volatile bool speedAsap = false;   // just got busy: ask now, not at the next check
+
 // health: after repeated failures, let Wi-Fi take over for a while
 static uint32_t failTimes[3] = { 0, 0, 0 };
 static uint32_t unhealthyUntil = 0;
@@ -324,14 +329,51 @@ static void handshake(const uint8_t *m, size_t n) {
     size_t bl = min((size_t)gBuild.length(), sizeof(hello) - 1);
     memcpy(hello + 1, gBuild.c_str(), bl);
     if (sendSealed(hello, 1 + bl)) {
-      bleSetBusy(false);   // idle: a slow, low-power link until there's something to send
+      busyEnded = millis();   // stays fast for a moment, then slow and low-power (keepSpeed)
       Serial.printf("Bluetooth: linked to the phone (MTU %u)\n", (unsigned)mtu);
     }
   }
 }
 
+// The link has two speeds: fast while something is being sent, slow (low power) when idle. The
+// phone can only take one change at a time, and a second request right after the first is refused.
+// That left the link slow for a question asked right after an answer (8 s to send 12 s of speech).
+// So the ble task compares the real speed with the wanted one and asks until they match, and it
+// waits a while before slowing down, so a follow-up question finds the link still fast.
+#define SLOW_AFTER_MS 10000
+
+static void keepSpeed() {
+  static uint32_t checkedAt = 0, askedAt = 0;
+  static int asks = 0, lastWant = -1;
+  if (linkState != L_LINKED || connHandle == BLE_HS_CONN_HANDLE_NONE) { lastWant = -1; return; }
+  if (!speedAsap && millis() - checkedAt < 200) return;
+  speedAsap = false;
+  checkedAt = millis();
+  int want = __atomic_load_n(&busyCount, __ATOMIC_RELAXED) > 0 || millis() - busyEnded < SLOW_AFTER_MS;
+  struct ble_gap_conn_desc d;
+  if (ble_gap_conn_find(connHandle, &d) != 0) return;
+  bool isFast = d.conn_itvl <= 24;   // units of 1.25 ms
+  if (want != lastWant) { lastWant = want; asks = 0; askedAt = 0; }
+  if (isFast == (bool)want) {
+    if (asks) Serial.printf("Bluetooth: %s link (%u ms) after %d request%s\n", want ? "fast" : "slow",
+                            (unsigned)(d.conn_itvl * 5 / 4), asks, asks == 1 ? "" : "s");
+    asks = 0;
+    return;
+  }
+  uint32_t wait = asks < 8 ? 400 : 30000;   // the phone may simply not want to: don't nag it
+  if (askedAt && millis() - askedAt < wait) return;
+  struct ble_gap_upd_params p = {};
+  if (want) { p.itvl_min = 12; p.itvl_max = 24; p.latency = 0; p.supervision_timeout = 400; }   // 15-30 ms
+  else { p.itvl_min = 96; p.itvl_max = 192; p.latency = 4; p.supervision_timeout = 600; }       // 120-240 ms
+  int rc = ble_gap_update_params(connHandle, &p);
+  if (rc && rc != BLE_HS_EALREADY) Serial.printf("Bluetooth: speed change refused (%d)\n", rc);
+  askedAt = millis() | 1;
+  asks++;
+}
+
 static void bleTask(void *) {
   for (;;) {
+    keepSpeed();
     if (hsLen) {
       uint8_t m[sizeof(hsMsg)];
       size_t n = hsLen;
@@ -413,13 +455,11 @@ bool bleTakeNudge() {
 }
 
 void bleSetBusy(bool busy) {
-  static int busyCount = 0;
-  if (busy) busyCount++; else if (busyCount > 0) busyCount--;
-  if (connHandle == BLE_HS_CONN_HANDLE_NONE) return;
-  struct ble_gap_upd_params p = {};
-  if (busyCount) { p.itvl_min = 12; p.itvl_max = 24; p.latency = 0; p.supervision_timeout = 400; }   // 15-30 ms
-  else { p.itvl_min = 96; p.itvl_max = 192; p.latency = 4; p.supervision_timeout = 600; }            // 120-240 ms
-  ble_gap_update_params(connHandle, &p);
+  if (busy) { __atomic_add_fetch(&busyCount, 1, __ATOMIC_RELAXED); speedAsap = true; }
+  else {
+    busyEnded = millis();
+    if (__atomic_sub_fetch(&busyCount, 1, __ATOMIC_RELAXED) < 0) __atomic_store_n(&busyCount, 0, __ATOMIC_RELAXED);
+  }
 }
 
 void bleNoteFailure() {

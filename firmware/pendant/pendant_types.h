@@ -20,6 +20,14 @@ struct ListRow {
   bool tap;
   int lines, split, next;   // two-line titles: where the first line ends and the second starts
 };
+// A line of a list, worked out once: each letter's picture (in the font) and place.
+struct ListGlyph { const uint8_t *bits; int16_t x, end; int8_t top; uint8_t w, h; bool space; };
+struct ListLine {
+  const void *list; int row, part;   // whose line this is
+  uint32_t used;                     // when it was last drawn (the oldest makes room for a new one)
+  int count;
+  ListGlyph g[80];
+};
 struct CurvedList {
   lv_obj_t *box, *spacer, *ticks;   // what scrolls, how far it can, and the ticks at the left edge
   int rowH, lines;                  // row height, and how many lines a title can take
