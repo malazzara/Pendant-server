@@ -3,6 +3,7 @@ import SwiftUI
 /// New timer (duration wheels + label) or reminder (date and time + text).
 struct AddAlarmSheet: View {
     let model: TimersModel
+    var draft = AlarmDraft()
     @Environment(AppModel.self) private var app
     @Environment(\.dismiss) private var dismiss
 
@@ -65,6 +66,10 @@ struct AddAlarmSheet: View {
             }
         }
         .presentationDetents([.medium, .large])
+        .onAppear {
+            kind = draft.isReminder ? .reminder : .timer
+            label = draft.label
+        }
     }
 
     private func wheel(value: Binding<Int>, range: ClosedRange<Int>, unit: String) -> some View {

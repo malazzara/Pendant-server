@@ -10,8 +10,9 @@ without saying so; if the app needs a new endpoint, add it to `app.py` and the s
   `~/tools/xcodegen-dl/` (official GitHub release); `build.sh` finds it there or on PATH.
 - `./build.sh` regenerates the project and builds for the simulator; it prints errors and
   ends with BUILD OK or BUILD FAILED (full log in `build/last-build.log`).
-- Debug-only launch arguments for the simulator: `-demo` (sample data, no server) and
-  `-tab ask|timers|memory|settings`, e.g.
+- Debug-only launch arguments for the simulator: `-demo` (sample data, no server),
+  `-attention` (with `-demo`: low battery and a very full day) and
+  `-tab ask|timers|memory|settings` (ask and settings open as sheets over Today), e.g.
   `xcrun simctl launch booted com.lazzara.pendant -demo -tab memory`.
 - Push and the QR scanner need a real iPhone.
 - Signing: automatic, Team ID `55JAWAKBS3` (set in `project.yml`).

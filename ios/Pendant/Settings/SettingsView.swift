@@ -3,6 +3,7 @@ import SwiftUI
 /// Every editable server setting, grouped, plus connection status, push and pairing.
 struct SettingsView: View {
     @Environment(AppModel.self) private var app
+    @Environment(\.dismiss) private var dismiss
     @State private var model = SettingsModel()
     @State private var confirmForget = false
 
@@ -38,6 +39,12 @@ struct SettingsView: View {
             .readableContentMargins()
             .pendantBackground()
             .navigationTitle("Settings")
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }.disabled(model.isDirty)   // the bar below saves or discards
+                }
+            }
+            .interactiveDismissDisabled(model.isDirty)
             // Unsaved changes: a bar along the bottom, always in view (the top of the screen
             // scrolls away, and the keyboard covers the rest).
             .safeAreaInset(edge: .bottom) {

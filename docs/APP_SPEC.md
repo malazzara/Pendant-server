@@ -26,14 +26,25 @@ person, distributed through **TestFlight** (internal testing, no App Review).
   Later: Bluetooth (NSBluetoothAlwaysUsageDescription), Background Modes > Uses Bluetooth LE
   accessories, App Groups (for widgets).
 
-## Look and feel
-Match the pendant. Black background, soft grays, one glowing orb as the brand mark.
+## Look and feel ("Halo")
+The day sits on a ring around the orb, like a watch face, so the phone and the pendant feel like
+one object. Black background, soft grays, one glowing orb.
 - Text `#F2F2F2`, secondary `#B4B4BA`, tertiary `#9A9AA0`, hairlines `#222226`,
-  cards `#1C1C20`, accent blue `#2F6FE0`, link `#6FA3FF`, green `#3DDC84`, amber `#FFBB3D`.
-- Orb colors by state: teal (idle), coral (listening), amber (thinking), blue (speaking).
-  Draw the orb in SwiftUI (radial gradient + blur + slow "breathing" scale), not an image.
-- SF Pro, large rounded titles, generous spacing, cards with 20 pt corners. Haptics on
-  important taps. Respect Dynamic Type.
+  cards `#1C1C20`, accent blue `#2F6FE0`, link and reminders `#6FA3FF`, green `#3DDC84`,
+  timers amber `#FFBB3D`, teal marker `#39D9C8`, idle ticks `#4A4A52`.
+- **Numbers** are large, light and tabular. No cards on the three main screens: plain rows and
+  hairlines. Sheets (chat, settings, pairing, editing) stay plain system forms.
+- **Orb** (`Halo/HaloOrb.swift`): teal idle, coral listening (grows with the mic level), amber
+  thinking, blue speaking. It breathes 1 → 1.05 over 4 s, and a new color floods out from where the
+  thumb is. There is one orb (`TalkOrb`) for the whole app: it moves between the middle of
+  Today's ring and the dock, so a hold that starts in the dock carries on.
+- **Rings** (`Halo/Ring.swift`) are drawn on a 360-unit square and scaled. 0° is the top.
+- **Buttons** are capsules (`Core/PillStyle.swift`); one light one per screen for the main action.
+- **Feel**: a light tick per step on a ring or wheel, a firmer one when landing on an item, a tick
+  when it starts listening, a soft tap when the answer lands. Springs that can be interrupted.
+- **Accessibility**: Reduce Motion stops the breathing, waveform and wheel turning; rings are
+  adjustable for VoiceOver; text follows Dynamic Type, except where words must fit side by side.
+- Wide windows (iPhone Duo open, landscape) put the ring on one half and the rest on the other.
 
 ## Pairing (first launch)
 1. Welcome screen with the orb: "Pair your pendant server".
@@ -46,45 +57,56 @@ Match the pendant. Black background, soft grays, one glowing orb as the brand ma
    device token to `POST /v1/app/register` (`sandbox: true` for Debug builds,
    `false` for TestFlight/Release — use a compile-time flag).
 
-## Tabs
-### 1. Home
-- Big orb at the top, colored by what the pendant is doing (idle teal unless a job runs: amber).
-- **Pendant card**: battery % (and charging), online/last seen ("2 min ago"; it checks in
-  every 10 min when idle, more often when busy), network ("Wi-Fi" or "Away · phone"),
-  signal, firmware build. If `latest_firmware` differs from `pendant.fw`, show
-  "Update available — tap Update now on the pendant".
-- **Working on**: running background jobs (titles) with a subtle progress shimmer.
-- **Up next**: the next timers/reminders (live countdown for timers).
-- **Inbox**: unread finished jobs and today's briefing, newest first.
-- Pull to refresh; refresh every 30 s while visible.
+## Screens
+A text dock at the bottom: Today / Timers / Memory. On Timers and Memory a small orb sits beside
+it: hold it to talk (this goes to Today). On Today that spot is a keyboard button for Chat.
 
-### 2. Ask
-A chat screen with the same assistant (same memory, tools, web search) as the pendant.
-- `POST /v1/chat {"text"}` → `{"answer"}` (can take a few seconds; show a typing orb).
-- Conversation shown as bubbles; long-press to copy.
-- A "Hand off" button next to Send: sends the text as a background job
-  (`POST /v1/handoff {"task","title"}`; ask for a 2–4 word title, prefilled from the text).
-- Hold-to-talk mic button (shown when the text field is empty) that records 16 kHz mono 16-bit
-  PCM, sends it to `POST /v1/talk?raw=1`, and plays the streamed reply (see "Voice protocol").
-  The transcript and each sentence appear as bubbles; a big orb shows listening / thinking /
-  speaking; tap it or the stop button to interrupt.
+### 1. Today
+- **Top**: what's next: its name, a very large number (countdown for a timer, clock time for a
+  reminder) and a small line ("Rings on your pendant", "in 1 hr 12 min").
+- **Ring**: the next 12 hours with "Now" at the top, a tick every 5°, longer ticks on the real
+  hours and a time at each quarter. Reminders are blue beads; up to 3 running timers are amber arcs inside (one
+  turn = 60 minutes). A white pointer marks what's selected. Drag to scrub: the number becomes the
+  item you reach, or that time with "Nothing set". After 10 s it goes back to what's next.
+- **Orb**: the talk button. An amber spark circles it while a background job runs.
+- **Below**: running jobs ("Working"), unread results ("Read" opens them), earlier results. With
+  more than 8 things in 12 hours, a row opens them as a list.
+- **Status line**: battery and connection in one small line, with Settings beside it. It turns
+  amber when the pendant is offline, at 15% or less, or has an update. Tap for the full
+  pendant card (signal, firmware, Find pendant).
+- Refreshes every 30 s while visible.
+
+### 2. Talking (on Today)
+- Hold the orb and let go to send, or tap it and talk (sends when you stop). Tap while it thinks
+  or speaks to stop. Same audio path as before (`POST /v1/talk?raw=1`, see "Voice protocol").
+- The day ring becomes 120 lines: a voice waveform, then a turning comet, then a soft pulse.
+- Your words, then the answer, appear at the top word by word. The server sends the transcript
+  only after you finish talking, so your words show then, not while you speak.
+- Afterwards: Remind me, Chat, Done, and a field for a follow-up.
+- **Chat** (sheet) keeps the whole conversation, typing (`POST /v1/chat {"text"}` → `{"answer"}`)
+  and the mic. **Hand off** appears next to Send once there's text (`POST /v1/handoff
+  {"task","title"}`; asks for a 2–4 word title, prefilled).
 
 ### 3. Timers
-- List from `GET /v1/alarms` (`{id, at, label, kind}`), live countdowns for timers,
-  date/time for reminders. Swipe to delete → `DELETE /v1/alarms/{id}`.
-- "+" sheet: Timer (duration wheel + label) → `POST /v1/alarms {"kind":"timer","seconds","label"}`;
-  Reminder (date picker + text) → `POST /v1/alarms {"kind":"reminder","when":"YYYY-MM-DDTHH:MM","label"}`
-  (local time, no zone).
-- These ring on the pendant. Optionally also schedule a local iOS notification for each.
+- A 60-tick dial: drag the amber knob to set 1–60 minutes, or use − and + (hold to repeat). One
+  button, "Start 15 min" → `POST /v1/alarms {"kind":"timer","seconds","label"}`.
+- Below, the list from `GET /v1/alarms` (`{id, at, label, kind}`). Each timer has a small ring on
+  the dial's scale (full = an hour or more). Swipe to delete → `DELETE /v1/alarms/{id}`.
+- "Reminder or longer timer" opens the sheet: duration wheel + label, or a date and text →
+  `POST /v1/alarms {"kind":"reminder","when":"YYYY-MM-DDTHH:MM","label"}` (local time, no zone).
+- These ring on the pendant.
 
 ### 4. Memory
-- **What it knows about you**: `GET /v1/memory` → `{"facts": [...]}`. Edit inline, swipe
-  to delete, "+" to add, drag to reorder; Save sends the whole list to `PUT /v1/memory`.
-- **Notes**: `GET /v1/notes` → `{"items":[{"text","meta"}]}` grouped by `meta` (topic).
-- **History**: `GET /v1/history?limit=100` → `{"items":[{"q","a","t"}]}` (t = unix time);
-  searchable list, tap for the full exchange.
+About you / Notes / History at the top. Rows follow the edge of a large wheel that turns as you
+scroll, with a teal marker at the focus line. Touch and hold a row to copy it.
+- **About you**: `GET /v1/memory` → `{"facts": [...]}`. Tap a fact to show Forget (with Undo).
+  "Edit" opens the list to change, add, delete and reorder; every save sends the whole list to
+  `PUT /v1/memory`.
+- **Notes**: `GET /v1/notes` → `{"items":[{"text","meta"}]}`; `meta` is the topic.
+- **History**: `GET /v1/history?limit=100` → `{"items":[{"q","a","t"}]}` (t = unix time). Tap for
+  the full exchange; "Search" opens a searchable list.
 
-### 5. Settings
+### 5. Settings (sheet from Today's status line)
 Built from `GET /v1/settings`, which returns every editable setting:
 `{"NAME": {"kind": "text|secret|time|choice:a|b", "set": bool, "value": str|null}}`.
 Secrets come back as `value: null` with `set` true/false: show "Connected" / "Not set",
@@ -108,8 +130,8 @@ Group them like this:
 
 ## Push notifications
 The server sends alerts for finished background jobs (`title` "Done: …", custom key `inbox`
-= inbox item id) and the morning briefing ("Good morning"). Tapping one opens Home and
-scrolls to that inbox item. Inbox items come from `GET /v1/inbox` →
+= inbox item id) and the morning briefing ("Good morning"). Tapping one opens Today and
+shows that result. Inbox items come from `GET /v1/inbox` →
 `{"items":[{id,title,text,t,read,kind}], "jobs":[titles]}`; `kind` is `job` or `briefing`.
 Mark read with `POST /v1/inbox/{id}/read`.
 
@@ -161,7 +183,7 @@ Closing the connection early interrupts the answer (the server stops right away)
 ## Later
 - A Live Activity for a running hand-off job.
 - Action Button: true hold-to-talk from the lock screen (today the Action Button can run
-  "Talk to Pendant", which opens Ask).
+  "Talk to Pendant", which opens Today and starts listening).
 
 ## Widgets (done)
 `ios/PendantWidgets/`: one "Pendant" widget for the lock screen (circular: battery gauge, or the
@@ -173,6 +195,6 @@ widget share (`keychain-access-groups`), so the token still never leaves the Key
 ## Siri and Shortcuts (done)
 App Shortcuts in `ios/Pendant/Intents/`, no setup needed: "Ask Pendant" (question → answer,
 via `/v1/chat`), "Hand off to Pendant" (`/v1/handoff`), "Start a Pendant timer"
-(`/v1/alarms`), "Talk to Pendant" (opens Ask; good on the Action Button). They read the
+(`/v1/alarms`), "Talk to Pendant" (opens Today, listening; good on the Action Button). They read the
 pairing from the Keychain. Phrases are a contract once shipped: add new ones, don't rename.
 - Connectors for QuickBooks and the restaurant POS (server code exists for QuickBooks, parked).

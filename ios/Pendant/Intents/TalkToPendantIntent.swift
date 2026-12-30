@@ -1,6 +1,6 @@
 import AppIntents
 
-/// Opens Ask and starts listening (hands-free: it sends when you stop talking).
+/// Opens Today and starts listening (hands-free: it sends when you stop talking).
 /// For the Action Button, Siri and Control Center.
 struct TalkToPendantIntent: AppIntent {
     static let title: LocalizedStringResource = "Talk to Pendant"
@@ -12,7 +12,7 @@ struct TalkToPendantIntent: AppIntent {
         // Also built into the widget extension (for the Control Center button); an intent that
         // opens the app runs in the app, so only the app needs to do anything here.
         #if !WIDGET_EXTENSION
-        AppModel.current?.selectedTab = .ask
+        AppModel.current?.selectedTab = .today
         AppModel.current?.talkRequested = true
         #endif
         return .result()
