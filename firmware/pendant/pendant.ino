@@ -647,9 +647,10 @@ void handleTalk() {
   talkUlaw = awayMode || phone;   // 8-bit audio: half the data (full quality stutters over Bluetooth)
   if (phone) { bleSetBusy(true); Serial.println("Talking through the phone (Bluetooth)"); }
   else if (talkUlaw) Serial.println("Away mode: 8-bit audio");
-  Serial.printf("Free internal memory %u KB (largest block %u KB)\n",
+  Serial.printf("Free internal memory %u KB (largest block %u KB), PSRAM %u KB\n",
                 (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024),
-                (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) / 1024));
+                (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) / 1024),
+                (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024));
   xTaskNotifyGive(uploaderHandle);
 
   for (int i = 0; i < 3; i++) i2s.readBytes((char *)chunk, sizeof(chunk));  // drop stale audio and the touch click
