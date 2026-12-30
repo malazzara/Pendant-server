@@ -1128,7 +1128,16 @@ static void rounderCb(lv_disp_drv_t *d, lv_area_t *a) {   // the panel wants eve
 
 static void touchCb(lv_indev_drv_t *drv, lv_indev_data_t *data) {
   int16_t x[10], y[10];
+  static uint32_t lastDownMs = 0;
   bool down = touch.getPoint(x, y, touch.getSupportTouchPoint()) > 0;
+  if (down) lastDownMs = millis();
+  // While you hold to talk, the touch chip sometimes misses a reading for a frame or two.
+  // Only count it as letting go once the finger has been off for a moment, or a blip
+  // would send the question mid-sentence.
+  if (!down && pressing && holdStarted && millis() - lastDownMs < 250) {
+    data->point.x = lastX; data->point.y = lastY; data->state = LV_INDEV_STATE_PR;
+    return;
+  }
   data->point.x = lastX;
   data->point.y = lastY;
   data->state = LV_INDEV_STATE_REL;
